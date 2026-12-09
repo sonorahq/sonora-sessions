@@ -9,7 +9,7 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::mpsc;
 
-use crate::hub::{self, Hub, Place};
+use crate::hub::{self, Hub, Newcomer, Place};
 use crate::protocol::{Reason, Reply, Request, VERSION};
 
 /// How many replies wait for a client before newer ones are dropped.
@@ -61,6 +61,7 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                 name,
                 image,
                 provider,
+                matching,
             } => {
                 if version != VERSION {
                     refuse(&outbox, Reason::Version, None);
@@ -73,13 +74,12 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                     refuse(&outbox, Reason::Invalid, None);
                     continue;
                 };
-                match hub.create(
-                    display(name),
-                    picture(image),
-                    provider,
-                    from,
-                    outbox.clone(),
-                ) {
+                let newcomer = Newcomer {
+                    name: display(name),
+                    image: picture(image),
+                    matching,
+                };
+                match hub.create(newcomer, provider, from, outbox.clone()) {
                     Ok(joined) => place = Some(joined),
                     Err(reason) => refuse(&outbox, reason, None),
                 }
@@ -90,6 +90,7 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                 name,
                 image,
                 providers,
+                matching,
             } => {
                 if version != VERSION {
                     refuse(&outbox, Reason::Version, None);
@@ -99,14 +100,12 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                     hub.leave(&old, true);
                 }
                 let code: String = code.chars().filter(char::is_ascii_digit).collect();
-                match hub.join(
-                    &code,
-                    display(name),
-                    picture(image),
-                    &providers,
-                    from,
-                    outbox.clone(),
-                ) {
+                let newcomer = Newcomer {
+                    name: display(name),
+                    image: picture(image),
+                    matching,
+                };
+                match hub.join(&code, newcomer, &providers, from, outbox.clone()) {
                     Ok(joined) => place = Some(joined),
                     Err((reason, provider)) => refuse(&outbox, reason, provider),
                 }

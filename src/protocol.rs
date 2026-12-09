@@ -21,9 +21,14 @@ pub enum Request {
         #[serde(default)]
         image: Option<String>,
         provider: String,
+        /// Whether the sender finds a song shared from another provider on its own one. A
+        /// session started so lets in members of any provider who can do the same.
+        #[serde(default)]
+        matching: bool,
     },
     /// Joins the session `code` names. `providers` are the slugs the client has an account for,
-    /// and one of them has to be the session's.
+    /// and one of them has to be the session's, unless both the session and the sender are
+    /// `matching`. A sender that is not cannot join a session that is.
     Join {
         version: u32,
         code: String,
@@ -31,6 +36,8 @@ pub enum Request {
         #[serde(default)]
         image: Option<String>,
         providers: Vec<String>,
+        #[serde(default)]
+        matching: bool,
     },
     /// What plays on the sender now. `seq` counts the sender's own states, and every member,
     /// the sender included, hears the state back in the order the server took it.
@@ -52,9 +59,11 @@ pub enum Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
     /// The sender is in the session now. `state` is what plays there, if anything does.
+    /// `matching` says its members may play from other providers than `provider`.
     Joined {
         code: String,
         provider: String,
+        matching: bool,
         you: String,
         members: Vec<Member>,
         state: Option<Playback>,
@@ -99,7 +108,8 @@ pub enum Reason {
     Busy,
     /// The sender's address already started as many live sessions as one may.
     TooMany,
-    /// The client speaks another protocol version.
+    /// The client speaks another protocol version, or cannot play a session whose members play
+    /// from other providers.
     Version,
     /// The request made no sense in this state, as a state sent outside a session.
     Invalid,
@@ -116,7 +126,8 @@ pub struct Member {
 }
 
 /// Playback as one member shares it. Tracks are the provider's own models, which the server
-/// passes on without reading beyond their ids.
+/// passes on without reading beyond their ids. In a `matching` session a track also names the
+/// provider it is from, which the server passes on too.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Playback {
     /// The track playing, or `None` while the member plays nothing that can be shared.
