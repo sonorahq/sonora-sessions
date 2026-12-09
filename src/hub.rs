@@ -80,6 +80,7 @@ struct Seat {
     id: String,
     name: String,
     image: Option<String>,
+    provider: Option<String>,
     host: bool,
     outbox: Outbox,
 }
@@ -103,6 +104,8 @@ pub enum Turned {
 pub struct Newcomer {
     pub name: String,
     pub image: Option<String>,
+    /// The provider they listen on, when they said.
+    pub provider: Option<String>,
     /// Whether they find a song shared from another provider on their own one.
     pub matching: bool,
 }
@@ -154,6 +157,7 @@ impl Hub {
                 id: member.clone(),
                 name: newcomer.name,
                 image: newcomer.image,
+                provider: newcomer.provider,
                 host: true,
                 outbox,
             }],
@@ -211,6 +215,7 @@ impl Hub {
             id: member.clone(),
             name: newcomer.name,
             image: newcomer.image,
+            provider: newcomer.provider,
             host: session.members.is_empty(),
             outbox,
         });
@@ -299,6 +304,26 @@ impl Hub {
 
     /// Takes `member` out of the session when the member at `place` hosts it, and tells them so.
     /// A request from anyone else, or about the host itself, changes nothing.
+    /// Notes that the member at `place` listens on `provider` now and tells everyone.
+    pub fn listens(&self, place: &Place, provider: String) {
+        let mut inner = self.lock();
+        let Some(session) = inner.sessions.get_mut(&place.code) else {
+            return;
+        };
+        let Some(seat) = session
+            .members
+            .iter_mut()
+            .find(|seat| seat.id == place.member)
+        else {
+            return;
+        };
+        if seat.provider.as_ref() == Some(&provider) {
+            return;
+        }
+        seat.provider = Some(provider);
+        session.announce_members(None);
+    }
+
     pub fn kick(&self, place: &Place, member: &str) {
         let mut inner = self.lock();
         let Some(session) = inner.sessions.get_mut(&place.code) else {
@@ -399,6 +424,7 @@ impl Session {
                 name: seat.name.clone(),
                 image: seat.image.clone(),
                 host: seat.host,
+                provider: seat.provider.clone(),
             })
             .collect()
     }

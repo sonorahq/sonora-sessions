@@ -77,6 +77,7 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                 let newcomer = Newcomer {
                     name: display(name),
                     image: picture(image),
+                    provider: Some(provider.clone()),
                     matching,
                 };
                 match hub.create(newcomer, provider, from, outbox.clone()) {
@@ -90,6 +91,7 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                 name,
                 image,
                 providers,
+                provider,
                 matching,
             } => {
                 if version != VERSION {
@@ -103,6 +105,7 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                 let newcomer = Newcomer {
                     name: display(name),
                     image: picture(image),
+                    provider: provider.and_then(slug),
                     matching,
                 };
                 match hub.join(&code, newcomer, &providers, from, outbox.clone()) {
@@ -119,6 +122,10 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                     hub.leave(&old, true);
                 }
             }
+            Request::Provider { provider } => match (&place, slug(provider)) {
+                (Some(place), Some(provider)) => hub.listens(place, provider),
+                _ => refuse(&outbox, Reason::Invalid, None),
+            },
             Request::Kick { member } => match &place {
                 Some(place) => hub.kick(place, &member),
                 None => refuse(&outbox, Reason::Invalid, None),
