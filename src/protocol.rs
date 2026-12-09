@@ -36,6 +36,9 @@ pub enum Request {
         #[serde(default)]
         image: Option<String>,
         providers: Vec<String>,
+        /// The provider the sender listens on, which the others see beside its face.
+        #[serde(default)]
+        provider: Option<String>,
         #[serde(default)]
         matching: bool,
     },
@@ -46,6 +49,8 @@ pub enum Request {
         #[serde(default)]
         seq: u64,
     },
+    /// The sender listens on `provider` now, as after a switch in a `matching` session.
+    Provider { provider: String },
     /// Leaves the session. The host leaving ends it for everyone.
     Leave,
     /// Removes the member `member` from the session. Only the host may.
@@ -123,6 +128,9 @@ pub struct Member {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     pub host: bool,
+    /// The provider they listen on, when their client said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 /// Playback as one member shares it. Tracks are the provider's own models, which the server
