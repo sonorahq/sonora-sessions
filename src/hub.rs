@@ -65,6 +65,8 @@ struct Misses {
 
 struct Session {
     provider: String,
+    /// Whether its members may play from other providers, each finding the songs on its own.
+    matching: bool,
     /// The members in the order they came. The host is always among them unless it is empty.
     members: Vec<Seat>,
     state: Option<Playback>,
@@ -97,6 +99,14 @@ pub enum Turned {
     Address,
 }
 
+/// Who starts or joins a session.
+pub struct Newcomer {
+    pub name: String,
+    pub image: Option<String>,
+    /// Whether they find a song shared from another provider on their own one.
+    pub matching: bool,
+}
+
 /// Why a join failed, with the session's provider when the client lacks it.
 pub type Refusal = (Reason, Option<String>);
 
@@ -112,8 +122,7 @@ impl Hub {
     /// Opens a session with the sender as its host and tells it the code.
     pub fn create(
         &self,
-        name: String,
-        image: Option<String>,
+        newcomer: Newcomer,
         provider: String,
         from: IpAddr,
         outbox: Outbox,
@@ -140,10 +149,11 @@ impl Hub {
         let member = inner.member_id();
         let session = Session {
             provider,
+            matching: newcomer.matching,
             members: vec![Seat {
                 id: member.clone(),
-                name,
-                image,
+                name: newcomer.name,
+                image: newcomer.image,
                 host: true,
                 outbox,
             }],
@@ -152,18 +162,23 @@ impl Hub {
             origin,
         };
         session.welcome(&code, &member);
-        tracing::info!(provider = %session.provider, "session {code} created");
+        tracing::info!(
+            provider = %session.provider,
+            matching = session.matching,
+            "session {code} created"
+        );
         inner.sessions.insert(code.clone(), session);
         Ok(Place { code, member })
     }
 
-    /// Adds the sender to the session `code` names, once it has an account for its provider.
-    /// The first to come back to a session that emptied becomes its host.
+    /// Adds the sender to the session `code` names, once it has an account for its provider or
+    /// both find songs on their own provider. A sender that cannot is kept out of a session that
+    /// does, where it would hear tracks of providers it cannot play. The first to come back to a
+    /// session that emptied becomes its host.
     pub fn join(
         &self,
         code: &str,
-        name: String,
-        image: Option<String>,
+        newcomer: Newcomer,
         providers: &[String],
         from: IpAddr,
         outbox: Outbox,
@@ -183,7 +198,10 @@ impl Hub {
         }
         let member = inner.member_id();
         let session = inner.sessions.get_mut(code).expect("checked above");
-        if !providers.contains(&session.provider) {
+        if session.matching && !newcomer.matching {
+            return Err((Reason::Version, None));
+        }
+        if !session.matching && !providers.contains(&session.provider) {
             return Err((Reason::Provider, Some(session.provider.clone())));
         }
         if session.members.len() >= MAX_MEMBERS {
@@ -191,8 +209,8 @@ impl Hub {
         }
         session.members.push(Seat {
             id: member.clone(),
-            name,
-            image,
+            name: newcomer.name,
+            image: newcomer.image,
             host: session.members.is_empty(),
             outbox,
         });
@@ -390,6 +408,7 @@ impl Session {
         let reply = Reply::Joined {
             code: code.to_owned(),
             provider: self.provider.clone(),
+            matching: self.matching,
             you: member.to_owned(),
             members: self.members(),
             state: self.state.clone(),
