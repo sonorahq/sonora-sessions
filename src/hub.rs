@@ -11,7 +11,7 @@ use rand::Rng as _;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::protocol::{Member, Playback, Reason, Reply};
+use crate::protocol::{CROSS_PROVIDER, Member, Playback, Reason, Reply};
 
 /// Where a connection's replies go, already serialized.
 pub type Outbox = mpsc::Sender<Arc<str>>;
@@ -65,8 +65,11 @@ struct Misses {
 
 struct Session {
     provider: String,
-    /// Whether its members may play from other providers, each finding the songs on its own.
-    matching: bool,
+    /// What the session asks of every member by now. It starts empty and only grows, as a
+    /// member joining on another provider makes [`CROSS_PROVIDER`] a condition of the session:
+    /// the members already in it have played songs of several providers, so one that cannot
+    /// must not come in after them.
+    needs: Vec<String>,
     /// The members in the order they came. The host is always among them unless it is empty.
     members: Vec<Seat>,
     state: Option<Playback>,
@@ -81,8 +84,18 @@ struct Seat {
     name: String,
     image: Option<String>,
     provider: Option<String>,
+    /// What this member's app said it can do, which decides what the session may ask of
+    /// everyone once a later member needs it.
+    features: Vec<String>,
     host: bool,
     outbox: Outbox,
+}
+
+impl Seat {
+    /// Whether this member's app listed `feature`.
+    fn can(&self, feature: &str) -> bool {
+        self.features.iter().any(|listed| listed == feature)
+    }
 }
 
 /// The session and member a connection stands for, which it hands back on every later request.
@@ -100,14 +113,29 @@ pub enum Turned {
     Address,
 }
 
-/// Who starts or joins a session.
+/// Who starts or joins a session: everything their request said about them.
 pub struct Newcomer {
     pub name: String,
     pub image: Option<String>,
     /// The provider they listen on, when they said.
     pub provider: Option<String>,
-    /// Whether they find a song shared from another provider on their own one.
-    pub matching: bool,
+    /// The providers they have an account for, so a session they cannot listen to on their own
+    /// provider can still be joined on its one.
+    pub providers: Vec<String>,
+    /// What their app said it can do, such as [`CROSS_PROVIDER`].
+    pub features: Vec<String>,
+}
+
+impl Newcomer {
+    /// Whether their app listed `feature`.
+    fn can(&self, feature: &str) -> bool {
+        self.features.iter().any(|listed| listed == feature)
+    }
+
+    /// Whether they have an account for `provider`.
+    fn has(&self, provider: &str) -> bool {
+        self.providers.iter().any(|slug| slug == provider)
+    }
 }
 
 /// Why a join failed, with the session's provider when the client lacks it.
@@ -152,12 +180,13 @@ impl Hub {
         let member = inner.member_id();
         let session = Session {
             provider,
-            matching: newcomer.matching,
+            needs: Vec::new(),
             members: vec![Seat {
                 id: member.clone(),
                 name: newcomer.name,
                 image: newcomer.image,
                 provider: newcomer.provider,
+                features: newcomer.features,
                 host: true,
                 outbox,
             }],
@@ -166,24 +195,18 @@ impl Hub {
             origin,
         };
         session.welcome(&code, &member);
-        tracing::info!(
-            provider = %session.provider,
-            matching = session.matching,
-            "session {code} created"
-        );
+        tracing::info!(provider = %session.provider, "session {code} created");
         inner.sessions.insert(code.clone(), session);
         Ok(Place { code, member })
     }
 
-    /// Adds the sender to the session `code` names, once it has an account for its provider or
-    /// both find songs on their own provider. A sender that cannot is kept out of a session that
-    /// does, where it would hear tracks of providers it cannot play. The first to come back to a
-    /// session that emptied becomes its host.
+    /// Adds the sender to the session `code` names, on its own provider where the session can
+    /// take one more, and on the session's where it cannot. The first to come back to a session
+    /// that emptied becomes its host.
     pub fn join(
         &self,
         code: &str,
         newcomer: Newcomer,
-        providers: &[String],
         from: IpAddr,
         outbox: Outbox,
     ) -> Result<Place, Refusal> {
@@ -202,20 +225,35 @@ impl Hub {
         }
         let member = inner.member_id();
         let session = inner.sessions.get_mut(code).expect("checked above");
-        if session.matching && !newcomer.matching {
-            return Err((Reason::Version, None));
-        }
-        if !session.matching && !providers.contains(&session.provider) {
-            return Err((Reason::Provider, Some(session.provider.clone())));
-        }
         if session.members.len() >= MAX_MEMBERS {
             return Err((Reason::Full, None));
+        }
+        let listens_elsewhere = newcomer
+            .provider
+            .as_ref()
+            .is_some_and(|slug| *slug != session.provider);
+        // a session already playing songs of several providers takes nobody who cannot find them
+        if session.asks(CROSS_PROVIDER) && !newcomer.can(CROSS_PROVIDER) {
+            return Err((Reason::Unsupported, None));
+        }
+        // the sender keeps its own provider once every member can find the others' songs on
+        // theirs, else it joins on the session's, and failing both it has nothing to listen on
+        let on_its_own = listens_elsewhere
+            && newcomer.can(CROSS_PROVIDER)
+            && session.members.iter().all(|seat| seat.can(CROSS_PROVIDER));
+        if !on_its_own && !newcomer.has(&session.provider) {
+            return Err((Reason::Provider, Some(session.provider.clone())));
+        }
+        if on_its_own && !session.asks(CROSS_PROVIDER) {
+            session.needs.push(CROSS_PROVIDER.to_owned());
+            tracing::info!("session {code} now spans several providers");
         }
         session.members.push(Seat {
             id: member.clone(),
             name: newcomer.name,
             image: newcomer.image,
             provider: newcomer.provider,
+            features: newcomer.features,
             host: session.members.is_empty(),
             outbox,
         });
@@ -302,28 +340,49 @@ impl Hub {
         session.announce_members(None);
     }
 
-    /// Takes `member` out of the session when the member at `place` hosts it, and tells them so.
-    /// A request from anyone else, or about the host itself, changes nothing.
-    /// Notes that the member at `place` listens on `provider` now and tells everyone.
+    /// Notes that the member at `place` listens on `provider` now and tells everyone. Moving to
+    /// another provider than the session's makes [`CROSS_PROVIDER`] a condition of the session,
+    /// the way joining on one does, and is turned down where a member could not follow.
     pub fn listens(&self, place: &Place, provider: String) {
         let mut inner = self.lock();
         let Some(session) = inner.sessions.get_mut(&place.code) else {
             return;
         };
-        let Some(seat) = session
+        if !session
+            .members
+            .iter()
+            .any(|seat| seat.id == place.member && seat.provider.as_ref() != Some(&provider))
+        {
+            return;
+        }
+        let elsewhere = provider != session.provider;
+        if elsewhere
+            && !session.asks(CROSS_PROVIDER)
+            && !session.members.iter().all(|seat| seat.can(CROSS_PROVIDER))
+        {
+            tracing::info!(
+                "session {} keeps to {}, a member cannot match songs across providers",
+                place.code,
+                session.provider
+            );
+            return;
+        }
+        if elsewhere && !session.asks(CROSS_PROVIDER) {
+            session.needs.push(CROSS_PROVIDER.to_owned());
+            tracing::info!("session {} now spans several providers", place.code);
+        }
+        if let Some(seat) = session
             .members
             .iter_mut()
             .find(|seat| seat.id == place.member)
-        else {
-            return;
-        };
-        if seat.provider.as_ref() == Some(&provider) {
-            return;
+        {
+            seat.provider = Some(provider);
         }
-        seat.provider = Some(provider);
         session.announce_members(None);
     }
 
+    /// Takes `member` out of the session when the member at `place` hosts it, and tells them so.
+    /// A request from anyone else, or about the host itself, changes nothing.
     pub fn kick(&self, place: &Place, member: &str) {
         let mut inner = self.lock();
         let Some(session) = inner.sessions.get_mut(&place.code) else {
@@ -416,6 +475,11 @@ impl Inner {
 }
 
 impl Session {
+    /// Whether the session asks `feature` of every member.
+    fn asks(&self, feature: &str) -> bool {
+        self.needs.iter().any(|asked| asked == feature)
+    }
+
     fn members(&self) -> Vec<Member> {
         self.members
             .iter()
@@ -425,6 +489,7 @@ impl Session {
                 image: seat.image.clone(),
                 host: seat.host,
                 provider: seat.provider.clone(),
+                features: seat.features.clone(),
             })
             .collect()
     }
@@ -434,7 +499,7 @@ impl Session {
         let reply = Reply::Joined {
             code: code.to_owned(),
             provider: self.provider.clone(),
-            matching: self.matching,
+            needs: self.needs.clone(),
             you: member.to_owned(),
             members: self.members(),
             state: self.state.clone(),
@@ -445,10 +510,12 @@ impl Session {
         }
     }
 
+    /// Tells everyone but `except` who is in the session and what it asks of them.
     fn announce_members(&self, except: Option<&str>) {
         self.broadcast(
             &Reply::Members {
                 members: self.members(),
+                needs: self.needs.clone(),
             },
             except,
         );
@@ -539,5 +606,207 @@ fn address(ip: IpAddr) -> IpAddr {
                 IpAddr::V6(std::net::Ipv6Addr::from(segments))
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hub() -> Arc<Hub> {
+        Arc::new(Hub::new(16))
+    }
+
+    fn outbox() -> Outbox {
+        mpsc::channel(16).0
+    }
+
+    fn here() -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    }
+
+    /// Someone listening on `provider`, with an account for each of `providers`, whose app can
+    /// match songs across providers when `matching` says so.
+    fn newcomer(provider: &str, providers: &[&str], matching: bool) -> Newcomer {
+        Newcomer {
+            name: "Listener".to_owned(),
+            image: None,
+            provider: Some(provider.to_owned()),
+            providers: providers.iter().map(|slug| (*slug).to_string()).collect(),
+            features: match matching {
+                true => vec![CROSS_PROVIDER.to_owned()],
+                false => Vec::new(),
+            },
+        }
+    }
+
+    /// Opens a session on `provider`, hosted by an app that can match when `matching` says so.
+    fn session(hub: &Arc<Hub>, provider: &str, matching: bool) -> String {
+        hub.create(
+            newcomer(provider, &[provider], matching),
+            provider.to_owned(),
+            here(),
+            outbox(),
+        )
+        .expect("the session opens")
+        .code
+    }
+
+    /// What the session asks of its members.
+    fn needs(hub: &Arc<Hub>, code: &str) -> Vec<String> {
+        hub.lock().sessions[code].needs.clone()
+    }
+
+    /// Which provider each member listens on, in the order they came.
+    fn listening(hub: &Arc<Hub>, code: &str) -> Vec<Option<String>> {
+        hub.lock().sessions[code]
+            .members
+            .iter()
+            .map(|seat| seat.provider.clone())
+            .collect()
+    }
+
+    /// A session asks nothing of its members while they all listen on its own provider, so an
+    /// app that knows nothing of matching still joins one a newer app opened.
+    #[test]
+    fn a_member_on_the_sessions_provider_joins_without_matching() {
+        let hub = hub();
+        let code = session(&hub, "spotify", true);
+        hub.join(
+            &code,
+            newcomer("spotify", &["spotify"], false),
+            here(),
+            outbox(),
+        )
+        .expect("the member joins");
+        assert_eq!(needs(&hub, &code), Vec::<String>::new());
+    }
+
+    /// A member listening elsewhere keeps its own provider and makes matching a condition of
+    /// the session from then on.
+    #[test]
+    fn a_member_listening_elsewhere_makes_the_session_span_providers() {
+        let hub = hub();
+        let code = session(&hub, "spotify", true);
+        hub.join(
+            &code,
+            newcomer("deezer", &["deezer"], true),
+            here(),
+            outbox(),
+        )
+        .expect("the member joins");
+        assert_eq!(needs(&hub, &code), vec![CROSS_PROVIDER.to_owned()]);
+        assert_eq!(
+            listening(&hub, &code),
+            vec![Some("spotify".to_owned()), Some("deezer".to_owned())]
+        );
+    }
+
+    /// Once the session spans providers, an app that cannot find the others' songs is turned
+    /// away rather than let in to hear tracks it cannot play.
+    #[test]
+    fn a_session_spanning_providers_turns_away_an_app_that_cannot_match() {
+        let hub = hub();
+        let code = session(&hub, "spotify", true);
+        hub.join(
+            &code,
+            newcomer("deezer", &["deezer"], true),
+            here(),
+            outbox(),
+        )
+        .expect("the member joins");
+        let refused = hub.join(
+            &code,
+            newcomer("spotify", &["spotify"], false),
+            here(),
+            outbox(),
+        );
+        assert!(matches!(refused, Err((Reason::Unsupported, None))));
+    }
+
+    /// A member of another provider joins on the session's own one when a member already in it
+    /// could not have found its songs, rather than take the session somewhere nobody follows.
+    #[test]
+    fn another_provider_joins_on_the_sessions_one_while_a_member_cannot_match() {
+        let hub = hub();
+        let code = session(&hub, "spotify", false);
+        hub.join(
+            &code,
+            newcomer("deezer", &["deezer", "spotify"], true),
+            here(),
+            outbox(),
+        )
+        .expect("the member joins");
+        assert_eq!(needs(&hub, &code), Vec::<String>::new());
+    }
+
+    /// Nothing is left to listen on: another provider, no account for the session's, and a
+    /// member who cannot match.
+    #[test]
+    fn a_member_with_nothing_to_listen_on_is_turned_away() {
+        let hub = hub();
+        let code = session(&hub, "spotify", false);
+        let refused = hub.join(
+            &code,
+            newcomer("deezer", &["deezer"], true),
+            here(),
+            outbox(),
+        );
+        assert!(matches!(refused, Err((Reason::Provider, Some(ref slug))) if slug == "spotify"));
+    }
+
+    /// Moving to another provider inside the session makes matching a condition of it, so the
+    /// members who stayed are told and nobody joins later who cannot follow.
+    #[test]
+    fn moving_to_another_provider_makes_the_session_span_providers() {
+        let hub = hub();
+        let code = session(&hub, "spotify", true);
+        let place = hub
+            .join(
+                &code,
+                newcomer("spotify", &["spotify", "deezer"], true),
+                here(),
+                outbox(),
+            )
+            .expect("the member joins");
+        hub.listens(&place, "deezer".to_owned());
+        assert_eq!(needs(&hub, &code), vec![CROSS_PROVIDER.to_owned()]);
+        assert_eq!(
+            listening(&hub, &code),
+            vec![Some("spotify".to_owned()), Some("deezer".to_owned())]
+        );
+    }
+
+    /// A member cannot drag the session onto a provider another member could not have followed
+    /// it to.
+    #[test]
+    fn moving_to_another_provider_is_turned_down_while_a_member_cannot_match() {
+        let hub = hub();
+        let code = session(&hub, "spotify", false);
+        let place = hub
+            .join(
+                &code,
+                newcomer("spotify", &["spotify", "deezer"], true),
+                here(),
+                outbox(),
+            )
+            .expect("the member joins");
+        hub.listens(&place, "deezer".to_owned());
+        assert_eq!(needs(&hub, &code), Vec::<String>::new());
+        assert_eq!(
+            listening(&hub, &code),
+            vec![Some("spotify".to_owned()), Some("spotify".to_owned())]
+        );
+    }
+
+    /// An app signed in nowhere has no provider and no account, so it never reaches a session.
+    #[test]
+    fn an_app_signed_in_nowhere_is_turned_away() {
+        let hub = hub();
+        let code = session(&hub, "spotify", true);
+        let mut nobody = newcomer("spotify", &[], true);
+        nobody.provider = None;
+        let refused = hub.join(&code, nobody, here(), outbox());
+        assert!(matches!(refused, Err((Reason::Provider, Some(_)))));
     }
 }
