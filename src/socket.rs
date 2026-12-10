@@ -9,7 +9,7 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::mpsc;
 
-use crate::hub::{self, Hub, Place};
+use crate::hub::{self, Hub, Newcomer, Place};
 use crate::protocol::{Reason, Reply, Request, VERSION};
 
 /// How many replies wait for a client before newer ones are dropped.
@@ -20,6 +20,11 @@ const IDLE: Duration = Duration::from_secs(60);
 const NAME: usize = 64;
 /// The longest provider slug accepted, in bytes.
 const SLUG: usize = 32;
+/// How many provider slugs and how many feature names one request may list. A client names a
+/// handful of each, and the rest is dropped before anything is kept.
+const LISTED: usize = 32;
+/// The longest feature name accepted, in bytes.
+const FEATURE: usize = 64;
 /// The longest picture address accepted, in bytes.
 const IMAGE: usize = 2048;
 
@@ -61,6 +66,7 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                 name,
                 image,
                 provider,
+                features,
             } => {
                 if version != VERSION {
                     refuse(&outbox, Reason::Version, None);
@@ -73,13 +79,14 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                     refuse(&outbox, Reason::Invalid, None);
                     continue;
                 };
-                match hub.create(
-                    display(name),
-                    picture(image),
-                    provider,
-                    from,
-                    outbox.clone(),
-                ) {
+                let newcomer = Newcomer {
+                    name: display(name),
+                    image: picture(image),
+                    provider: Some(provider.clone()),
+                    providers: vec![provider.clone()],
+                    features: named(features),
+                };
+                match hub.create(newcomer, provider, from, outbox.clone()) {
                     Ok(joined) => place = Some(joined),
                     Err(reason) => refuse(&outbox, reason, None),
                 }
@@ -90,6 +97,8 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                 name,
                 image,
                 providers,
+                provider,
+                features,
             } => {
                 if version != VERSION {
                     refuse(&outbox, Reason::Version, None);
@@ -99,14 +108,18 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                     hub.leave(&old, true);
                 }
                 let code: String = code.chars().filter(char::is_ascii_digit).collect();
-                match hub.join(
-                    &code,
-                    display(name),
-                    picture(image),
-                    &providers,
-                    from,
-                    outbox.clone(),
-                ) {
+                let newcomer = Newcomer {
+                    name: display(name),
+                    image: picture(image),
+                    provider: provider.and_then(slug),
+                    providers: providers
+                        .into_iter()
+                        .take(LISTED)
+                        .filter_map(slug)
+                        .collect(),
+                    features: named(features),
+                };
+                match hub.join(&code, newcomer, from, outbox.clone()) {
                     Ok(joined) => place = Some(joined),
                     Err((reason, provider)) => refuse(&outbox, reason, provider),
                 }
@@ -120,6 +133,10 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                     hub.leave(&old, true);
                 }
             }
+            Request::Provider { provider } => match (&place, slug(provider)) {
+                (Some(place), Some(provider)) => hub.listens(place, provider),
+                _ => refuse(&outbox, Reason::Invalid, None),
+            },
             Request::Kick { member } => match &place {
                 Some(place) => hub.kick(place, &member),
                 None => refuse(&outbox, Reason::Invalid, None),
@@ -146,6 +163,15 @@ fn display(name: String) -> String {
         true => "Listener".to_owned(),
         false => name,
     }
+}
+
+/// The feature names of a request that read as names at all, no more than `LISTED` of them.
+fn named(features: Vec<String>) -> Vec<String> {
+    features
+        .into_iter()
+        .take(LISTED)
+        .filter(|feature| !feature.is_empty() && feature.len() <= FEATURE)
+        .collect()
 }
 
 /// A provider slug, when it reads as one.
