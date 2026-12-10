@@ -9,6 +9,12 @@ use serde_json::Value;
 /// `Reason::Version`.
 pub const VERSION: u32 = 1;
 
+/// The one feature the server acts on itself, since who may join is its own job: the client
+/// finds a song shared from another service on its own one. Every other name a client lists is
+/// passed between the members untouched, so a feature they have to agree on ships without the
+/// server knowing of it.
+pub const CROSS_PROVIDER: &str = "cross-provider";
+
 /// What a client asks of the server.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -21,14 +27,16 @@ pub enum Request {
         #[serde(default)]
         image: Option<String>,
         provider: String,
-        /// Whether the sender finds a song shared from another provider on its own one. A
-        /// session started so lets in members of any provider who can do the same.
+        /// What the sender's app can do, such as [`CROSS_PROVIDER`]. A session asks nothing of
+        /// its members until one of them needs it, so this only says what the host could agree
+        /// to.
         #[serde(default)]
-        matching: bool,
+        features: Vec<String>,
     },
-    /// Joins the session `code` names. `providers` are the slugs the client has an account for,
-    /// and one of them has to be the session's, unless both the session and the sender are
-    /// `matching`. A sender that is not cannot join a session that is.
+    /// Joins the session `code` names. `providers` are the slugs the sender has an account for
+    /// and `provider` the one it listens on. A sender listening on another provider than the
+    /// session's joins on its own one when every member can match songs across providers, else
+    /// it joins on the session's provider, and failing both it is turned away.
     Join {
         version: u32,
         code: String,
@@ -39,8 +47,9 @@ pub enum Request {
         /// The provider the sender listens on, which the others see beside its face.
         #[serde(default)]
         provider: Option<String>,
+        /// What the sender's app can do, as in `Create`.
         #[serde(default)]
-        matching: bool,
+        features: Vec<String>,
     },
     /// What plays on the sender now. `seq` counts the sender's own states, and every member,
     /// the sender included, hears the state back in the order the server took it.
@@ -63,19 +72,23 @@ pub enum Request {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
-    /// The sender is in the session now. `state` is what plays there, if anything does.
-    /// `matching` says its members may play from other providers than `provider`.
+    /// The sender is in the session now. `state` is what plays there, if anything does, and
+    /// `needs` what the session asks of every member by now.
     Joined {
         code: String,
         provider: String,
-        matching: bool,
+        needs: Vec<String>,
         you: String,
         members: Vec<Member>,
         state: Option<Playback>,
         now: u64,
     },
-    /// Who is in the session after someone came, went or took over as host.
-    Members { members: Vec<Member> },
+    /// Who is in the session after someone came, went or took over as host, and what the session
+    /// asks of them, since a member coming can add to it.
+    Members {
+        members: Vec<Member>,
+        needs: Vec<String>,
+    },
     /// What plays in the session now, as the member `by` set it in their state `seq`. The
     /// sender hears its own states back too, which tells it everything before them is older.
     State {
@@ -113,9 +126,11 @@ pub enum Reason {
     Busy,
     /// The sender's address already started as many live sessions as one may.
     TooMany,
-    /// The client speaks another protocol version, or cannot play a session whose members play
-    /// from other providers.
+    /// The client speaks another protocol version.
     Version,
+    /// The session asks of its members something this client did not list among its features,
+    /// as playing a session whose members listen on several providers.
+    Unsupported,
     /// The request made no sense in this state, as a state sent outside a session.
     Invalid,
 }
@@ -131,11 +146,14 @@ pub struct Member {
     /// The provider they listen on, when their client said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// What their app can do, so the others can tell whom the session could still take in.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 /// Playback as one member shares it. Tracks are the provider's own models, which the server
-/// passes on without reading beyond their ids. In a `matching` session a track also names the
-/// provider it is from, which the server passes on too.
+/// passes on without reading beyond their ids. Where the members listen on several providers a
+/// track also names the one it is from, which the server passes on too.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Playback {
     /// The track playing, or `None` while the member plays nothing that can be shared.

@@ -31,6 +31,9 @@ Put it behind a reverse proxy with TLS and WebSocket upgrades allowed.
 `sonora-sessions health` exits with 0 while the local server answers `/health`. The Docker image
 uses it as its health check.
 
+[MODEL.md](MODEL.md) says what a session holds, which queue is which, and what the host, a member
+and the server may each do.
+
 ## Use it in Sonora
 
 Settings → Playback → Sessions: turn off **Use the official Sonora Sessions server**, type the
