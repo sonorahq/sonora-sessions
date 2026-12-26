@@ -6,7 +6,7 @@ The server behind Sonora Sessions.
 
 ```sh
 docker build -t sonora-sessions .
-docker run -d -p 8080:8080 --name sonora-sessions sonora-sessions
+docker run -d -p 127.0.0.1:8080:8080 --name sonora-sessions sonora-sessions
 ```
 
 Or without Docker: `cargo run --release`.
@@ -16,9 +16,14 @@ Or without Docker: `cargo run --release`.
 | `PORT`            | `8080`                 | Port to listen on                                        |
 | `RUST_LOG`        | `sonora_sessions=info` | Log level                                                |
 | `MAX_CONNECTIONS` | `100000` in the image  | People connected at once, about 9 KiB each while idle   |
-| `TRUSTED_PROXIES` | Cloudflare's ranges   | Comma-separated proxy ranges whose `CF-Connecting-IP` is believed |
+| `TRUSTED_PROXIES` | Cloudflare's ranges   | Comma-separated proxy ranges whose `CF-Connecting-IP` and `X-Forwarded-For` are believed |
 
-Put it behind a reverse proxy with TLS and WebSocket upgrades allowed.
+Put it behind a reverse proxy with TLS and WebSocket upgrades allowed, on the same machine or in
+its private network. The proxy has to send `X-Forwarded-For`, since the limits below count per
+address, and it is believed from any private address. For that reason the server's own port must
+not be open to the internet: a container sees such visitors come from its own private gateway. A
+proxy that reaches the server from a public address has to be listed in `TRUSTED_PROXIES`, which
+replaces Cloudflare's ranges, so list those as well if you use both.
 
 ## Endpoints
 
@@ -26,10 +31,30 @@ Put it behind a reverse proxy with TLS and WebSocket upgrades allowed.
 | ------------- | ----------------------------------------------- |
 | `GET /`       | `sonora-sessions`                               |
 | `GET /health` | `ok` while the server is up                     |
-| `GET /ws`     | The WebSocket Sonora connects to                |
+| `GET /ws`     | The WebSocket Sonora connects to. Requests with an `Origin`, which web pages send, get a 403 |
 
 `sonora-sessions health` exits with 0 while the local server answers `/health`. The Docker image
 uses it as its health check.
+
+## Limits
+
+| Per              | Connections | Live sessions started | Wrong codes in ten minutes |
+| ---------------- | ----------: | --------------------: | -------------------------: |
+| Address          |          32 |                     3 |                         20 |
+| IPv6 `/48`       |         256 |                    24 |                        160 |
+
+An address is an IPv4 address or an IPv6 `/64`. While the whole server hears more than 1000 wrong
+codes in ten minutes, an address gets 5 and a `/48` gets 40. A join turned down for any other reason
+counts as a wrong code too.
+
+A message may take 512 KiB. A connection may send 200 messages at once and 30 a second after that.
+One that sends more is read more slowly and loses nothing. A connection ends when it leaves more
+than 2 MiB of replies waiting, takes more than 30 seconds for one, or sends nothing for a minute.
+
+The replies waiting for everybody together may take 1.5 GiB. Past that the address or `/48` that
+leaves the most waiting loses its fullest connections first. What the sessions play may take 1 GiB
+together. Past that nobody can start another session, and the state of a running one may not grow
+beyond about 107 KiB, which most full queues stay below.
 
 [MODEL.md](MODEL.md) says what a session holds, which queue is which, and what the host, a member
 and the server may each do.

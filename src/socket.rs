@@ -6,60 +6,93 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
+use futures_util::stream::SplitStream;
 use futures_util::{SinkExt as _, StreamExt as _};
-use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+use crate::clean;
 use crate::hub::{self, Hub, Newcomer, Place};
+use crate::outbox::Outbox;
 use crate::protocol::{Reason, Reply, Request, VERSION};
 
-/// How many replies wait for a client before newer ones are dropped.
-const BACKLOG: usize = 64;
 /// How long a client may stay silent before the server hangs up. Sonora pings well within it.
 const IDLE: Duration = Duration::from_secs(60);
-/// The longest display name kept, in characters.
-const NAME: usize = 64;
-/// The longest provider slug accepted, in bytes.
-const SLUG: usize = 32;
-/// How many provider slugs and how many feature names one request may list. A client names a
-/// handful of each, and the rest is dropped before anything is kept.
-const LISTED: usize = 32;
-/// The longest feature name accepted, in bytes.
-const FEATURE: usize = 64;
-/// The longest picture address accepted, in bytes.
-const IMAGE: usize = 2048;
+/// How long writing one reply may take before the client counts as gone.
+const WRITE: Duration = Duration::from_secs(30);
+/// How many messages a client may send at once, and how many a second from then on. A seek key
+/// held down sends about thirty a second for as long as it is held.
+const BURST: f64 = 200.;
+const RATE: f64 = 30.;
+/// A message counts once more for every so many bytes, about as much as a state with a full queue
+/// takes.
+const WEIGHT: f64 = (128 << 10) as f64;
+/// How many messages opening or joining a session counts for, since it takes the server longer
+/// and no client does it often.
+const ENTRY: f64 = 10.;
 
-/// Serves one client until it hangs up or goes quiet, then takes it out of its session.
-pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
+/// Serves one client until it hangs up, goes quiet or falls too far behind, then takes it out of
+/// its session.
+pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr, outbox: Outbox) {
     let (mut sink, mut stream) = socket.split();
-    let (outbox, mut replies) = mpsc::channel::<Arc<str>>(BACKLOG);
-    let writer = tokio::spawn(async move {
-        while let Some(text) = replies.recv().await {
-            if sink
-                .send(Message::Text(text.as_ref().into()))
-                .await
-                .is_err()
-            {
-                break;
+    let replies = outbox.clone();
+    let mut writer = tokio::spawn(async move {
+        loop {
+            let text = replies.next().await;
+            let message = Message::Text(text.as_ref().into());
+            if !matches!(timeout(WRITE, sink.send(message)).await, Ok(Ok(()))) {
+                return;
             }
+            replies.written(&text);
         }
-        sink.close().await.ok();
     });
 
     let mut place: Option<Place> = None;
-    while let Ok(Some(Ok(message))) = tokio::time::timeout(IDLE, stream.next()).await {
+    tokio::select! {
+        () = listen(&mut stream, &hub, from, &outbox, &mut place) => {}
+        () = outbox.overrun() => tracing::warn!("a client is not keeping up, hanging up on it"),
+        _ = &mut writer => {}
+    }
+
+    if let Some(place) = place.take() {
+        hub.leave(&place, false);
+    }
+    writer.abort();
+}
+
+/// Reads the client's requests and hands them to the hub until it hangs up or goes quiet. `place`
+/// is where the client is in a session, for whoever ends this.
+async fn listen(
+    stream: &mut SplitStream<WebSocket>,
+    hub: &Hub,
+    from: IpAddr,
+    outbox: &Outbox,
+    place: &mut Option<Place>,
+) {
+    let mut allowance = Allowance::default();
+    let mut quiet = Instant::now() + IDLE;
+    while let Ok(Some(Ok(message))) = timeout_at(quiet, stream.next()).await {
         let text = match message {
             Message::Text(text) => text,
             Message::Close(_) => break,
-            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => continue,
+            // Sonora's own pings are requests, so these keep nobody connected
+            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {
+                allowance.spend(1.).await;
+                continue;
+            }
         };
+        allowance.spend(1. + text.len() as f64 / WEIGHT).await;
+        quiet = Instant::now() + IDLE;
         let request = match serde_json::from_str::<Request>(&text) {
             Ok(request) => request,
             Err(error) => {
                 tracing::debug!("unreadable request: {error}");
-                refuse(&outbox, Reason::Invalid, None);
+                refuse(outbox, Reason::Invalid, None);
                 continue;
             }
         };
+        if matches!(request, Request::Create { .. } | Request::Join { .. }) {
+            allowance.spend(ENTRY).await;
+        }
         match request {
             Request::Create {
                 version,
@@ -67,28 +100,30 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                 image,
                 provider,
                 features,
+                token,
             } => {
                 if version != VERSION {
-                    refuse(&outbox, Reason::Version, None);
+                    refuse(outbox, Reason::Version, None);
                     continue;
                 }
                 if let Some(old) = place.take() {
                     hub.leave(&old, true);
                 }
-                let Some(provider) = slug(provider) else {
-                    refuse(&outbox, Reason::Invalid, None);
+                let Some(provider) = clean::slug(provider) else {
+                    refuse(outbox, Reason::Invalid, None);
                     continue;
                 };
                 let newcomer = Newcomer {
-                    name: display(name),
-                    image: picture(image),
+                    name: clean::name(&name),
+                    image: clean::picture(image),
                     provider: Some(provider.clone()),
                     providers: vec![provider.clone()],
-                    features: named(features),
+                    features: clean::features(features),
+                    token: clean::token(token),
                 };
                 match hub.create(newcomer, provider, from, outbox.clone()) {
-                    Ok(joined) => place = Some(joined),
-                    Err(reason) => refuse(&outbox, reason, None),
+                    Ok(joined) => *place = Some(joined),
+                    Err(reason) => refuse(outbox, reason, None),
                 }
             }
             Request::Join {
@@ -99,9 +134,10 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                 providers,
                 provider,
                 features,
+                token,
             } => {
                 if version != VERSION {
-                    refuse(&outbox, Reason::Version, None);
+                    refuse(outbox, Reason::Version, None);
                     continue;
                 }
                 if let Some(old) = place.take() {
@@ -109,83 +145,112 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr) {
                 }
                 let code: String = code.chars().filter(char::is_ascii_digit).collect();
                 let newcomer = Newcomer {
-                    name: display(name),
-                    image: picture(image),
-                    provider: provider.and_then(slug),
-                    providers: providers
-                        .into_iter()
-                        .take(LISTED)
-                        .filter_map(slug)
-                        .collect(),
-                    features: named(features),
+                    name: clean::name(&name),
+                    image: clean::picture(image),
+                    provider: provider.and_then(clean::slug),
+                    providers: clean::slugs(providers),
+                    features: clean::features(features),
+                    token: clean::token(token),
                 };
                 match hub.join(&code, newcomer, from, outbox.clone()) {
-                    Ok(joined) => place = Some(joined),
-                    Err((reason, provider)) => refuse(&outbox, reason, provider),
+                    Ok(joined) => *place = Some(joined),
+                    Err((reason, provider)) => refuse(outbox, reason, provider),
                 }
             }
-            Request::State { state, seq } => match &place {
-                Some(place) => hub.share(place, state, seq),
-                None => refuse(&outbox, Reason::Invalid, None),
+            Request::State { state, seq } => match place {
+                Some(place) => {
+                    if let Err(reason) = hub.share(place, *state, seq) {
+                        refuse(outbox, reason, None);
+                    }
+                }
+                None => refuse(outbox, Reason::Invalid, None),
             },
             Request::Leave => {
                 if let Some(old) = place.take() {
                     hub.leave(&old, true);
                 }
             }
-            Request::Provider { provider } => match (&place, slug(provider)) {
+            Request::Provider { provider } => match (&*place, clean::slug(provider)) {
                 (Some(place), Some(provider)) => hub.listens(place, provider),
-                _ => refuse(&outbox, Reason::Invalid, None),
+                _ => refuse(outbox, Reason::Invalid, None),
             },
-            Request::Kick { member } => match &place {
+            Request::Kick { member } => match place {
                 Some(place) => hub.kick(place, &member),
-                None => refuse(&outbox, Reason::Invalid, None),
+                None => refuse(outbox, Reason::Invalid, None),
             },
-            Request::Ping { t } => hub::send(&outbox, &Reply::Pong { t, now: hub::now() }),
+            Request::Ping { t } => outbox.send(&Reply::Pong { t, now: hub::now() }),
+        }
+        hub.relieve();
+    }
+}
+
+/// How much more a client may send right now. One that sends more is not read for a while, which
+/// holds up nobody else, and loses nothing it sent.
+struct Allowance {
+    left: f64,
+    since: Instant,
+}
+
+impl Default for Allowance {
+    fn default() -> Self {
+        Self {
+            left: BURST,
+            since: Instant::now(),
         }
     }
-
-    if let Some(place) = place.take() {
-        hub.leave(&place, false);
-    }
-    drop(outbox);
-    writer.abort();
 }
 
-fn refuse(outbox: &hub::Outbox, reason: Reason, provider: Option<String>) {
-    hub::send(outbox, &Reply::Error { reason, provider });
-}
-
-/// A display name as shown to the others: trimmed, cut short, and never empty.
-fn display(name: String) -> String {
-    let name: String = name.trim().chars().take(NAME).collect();
-    match name.is_empty() {
-        true => "Listener".to_owned(),
-        false => name,
+impl Allowance {
+    /// Takes `cost` messages off the allowance, and waits until it holds them.
+    async fn spend(&mut self, cost: f64) {
+        let earned = self.since.elapsed().as_secs_f64() * RATE;
+        self.since = Instant::now();
+        self.left = (self.left + earned).min(BURST) - cost;
+        if self.left < 0. {
+            sleep(Duration::from_secs_f64(-self.left / RATE)).await;
+        }
     }
 }
 
-/// The feature names of a request that read as names at all, no more than `LISTED` of them.
-fn named(features: Vec<String>) -> Vec<String> {
-    features
-        .into_iter()
-        .take(LISTED)
-        .filter(|feature| !feature.is_empty() && feature.len() <= FEATURE)
-        .collect()
+fn refuse(outbox: &Outbox, reason: Reason, provider: Option<String>) {
+    outbox.send(&Reply::Error { reason, provider });
 }
 
-/// A provider slug, when it reads as one.
-fn slug(provider: String) -> Option<String> {
-    let valid = !provider.is_empty()
-        && provider.len() <= SLUG
-        && provider
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
-    valid.then_some(provider)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// A picture address, when it is a short https one. Anything else is dropped, since every member
-/// loads it.
-fn picture(image: Option<String>) -> Option<String> {
-    image.filter(|image| hub::secure(image) && image.len() <= IMAGE)
+    /// Sends a state with a full queue every `gap` for `time` and says how long that took.
+    async fn sending(gap: Duration, time: Duration) -> Duration {
+        let mut allowance = Allowance::default();
+        // the pings an app opens with
+        allowance.spend(ENTRY + 11.).await;
+        let start = Instant::now();
+        let mut due = start;
+        while due - start < time {
+            tokio::time::sleep_until(due).await;
+            allowance.spend(2.).await;
+            due += gap;
+        }
+        start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_seek_key_is_never_held_up() {
+        let second = Duration::from_secs(1);
+        assert!(sending(second / 30, second * 5).await <= second * 5);
+        // and seeking about for as long as anyone likes
+        assert!(sending(second / 12, second * 60).await <= second * 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_is_slowed_down_to_the_rate() {
+        let mut allowance = Allowance::default();
+        let start = Instant::now();
+        for _ in 0..1_700 {
+            allowance.spend(1.).await;
+        }
+        let took = start.elapsed().as_secs_f64();
+        assert!((49.0..51.0).contains(&took), "{took}");
+    }
 }

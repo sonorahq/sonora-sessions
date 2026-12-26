@@ -2,40 +2,103 @@
 //! holds one lock that is never kept across an await, so a request is applied and announced to
 //! the members as one step.
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::collections::{BinaryHeap, HashMap};
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng as _;
-use serde_json::{Map, Value};
-use tokio::sync::mpsc;
 
-use crate::protocol::{CROSS_PROVIDER, Member, Playback, Reason, Reply};
-
-/// Where a connection's replies go, already serialized.
-pub type Outbox = mpsc::Sender<Arc<str>>;
+use crate::clean;
+use crate::outbox::Outbox;
+use crate::protocol::{CROSS_PROVIDER, Encoded, Member, Playback, Reason, Reply};
 
 /// How many people one session takes.
 const MAX_MEMBERS: usize = 16;
 /// How many sessions the server holds at once.
 const MAX_SESSIONS: usize = 10_000;
-/// How many upcoming tracks a shared state keeps. The rest are dropped.
-const MAX_UPCOMING: usize = 100;
+/// The largest state a session keeps, in bytes. With everything else a newcomer is told it stays
+/// under the 1 MiB that Sonora reads, so nobody is kept out by what plays in the session.
+const MAX_STATE: usize = 640 << 10;
+/// How many bytes the states of all sessions may take together before a new session is turned
+/// away and an old one's state may only grow to its fair share of them. So they never take more
+/// than twice as much, and nobody with a queue of common size is held back by what others keep.
+const KEPT: usize = 1 << 30;
+/// How many bytes of replies may wait for all clients together. Past it whoever leaves the most
+/// waiting is hung up on, until no more than three quarters are left. The process takes about half
+/// as much again, since what is being written is copied.
+const WAITING: usize = 3 << 29;
+/// How many codes there are, all of six digits.
+const CODES: u32 = 1_000_000;
+/// How many codes out of use lead to one session. Only a host who removes that many people within
+/// `LINGER` ever reaches it.
+const RETIRED: usize = 8;
+/// How many codes are tried before the server gives up on finding a free one.
+const TRIES: usize = 64;
+// with most codes free, a free one is found at once
+const _: () = assert!(MAX_SESSIONS * (RETIRED + 1) < CODES as usize / 10);
 /// How long a session outlives its last member, so a client whose connection dropped can come
-/// back to it with the same code.
+/// back to it with the same code. A member who dropped is remembered as long.
 const LINGER: Duration = Duration::from_secs(120);
+/// How long a host whose connection dropped can come back as the host. Sonora tries again five
+/// times within it.
+const GRACE: Duration = Duration::from_secs(60);
+/// How long after a member is told a session anew the state it answers with is not taken.
+const SETTLE: Duration = Duration::from_secs(5);
 /// How many codes one address may get wrong within `MISS_WINDOW` before it is turned away.
-const MISSES: u32 = 20;
+const MISSES: usize = 20;
+/// How many it may get wrong while the whole server hears more than `STRAIN` wrong codes, which
+/// means somebody is trying codes from many addresses. A code that is right is never held back
+/// by what others do.
+const STRAINED_MISSES: usize = 5;
+const STRAIN: usize = 1_000;
 const MISS_WINDOW: Duration = Duration::from_secs(600);
-/// How many live sessions one address may have started. An address is a whole IPv6 `/64`, which
-/// one household or one attacker holds all of.
+/// How many live sessions one address may have started.
 const HOSTED: usize = 3;
 /// How many connections one address may hold open at once.
 const CONNECTIONS: usize = 32;
-/// What Sonora puts before the id of a file on the listener's own disk. Such a track means
-/// nothing to anyone else, so it is never shared.
-const LOCAL_PREFIX: &str = "local:";
+/// How many times the allowance of one address a whole site gets, which many households may share.
+const SITE: usize = 8;
+
+/// A part of the internet that the limits count against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Network {
+    /// An IPv4 address, or the IPv6 `/64` one household or one attacker holds all of.
+    Address(IpAddr),
+    /// An IPv6 `/48`, which providers hand out whole and which holds 65 536 of those.
+    Site(Ipv6Addr),
+}
+
+impl Network {
+    /// Everything a connection from `ip` counts against.
+    fn of(ip: IpAddr) -> impl Iterator<Item = Self> {
+        let (address, site) = match ip.to_canonical() {
+            IpAddr::V4(v4) => (IpAddr::V4(v4), None),
+            IpAddr::V6(v6) => {
+                let cut =
+                    |bits: u32| Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << (128 - bits)));
+                (IpAddr::V6(cut(64)), Some(Self::Site(cut(48))))
+            }
+        };
+        std::iter::once(Self::Address(address)).chain(site)
+    }
+
+    /// The widest part of the internet around `ip` that one party may hold all of.
+    fn whole(ip: IpAddr) -> Self {
+        Self::of(ip)
+            .last()
+            .expect("every address is a network of its own")
+    }
+
+    /// How much it is allowed where one address is allowed `each`.
+    fn allowed(self, each: usize) -> usize {
+        match self {
+            Self::Address(_) => each,
+            Self::Site(_) => each * SITE,
+        }
+    }
+}
 
 /// The sessions, behind one lock.
 pub struct Hub {
@@ -43,27 +106,44 @@ pub struct Hub {
     /// How many connections the whole server holds open at once. It is what bounds the memory
     /// the server takes, since every connection keeps buffers and a queue of its own.
     capacity: usize,
+    /// `KEPT` and `WAITING`, which a test makes smaller.
+    kept: usize,
+    waiting: usize,
+    /// What waits in the outbox of every open connection together, in bytes.
+    total: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
 struct Inner {
-    sessions: HashMap<String, Session>,
-    /// The number the next member id is made from.
+    sessions: HashMap<u64, Session>,
+    /// The session each code leads to, codes from before a member was removed included.
+    codes: HashMap<String, u64>,
+    /// The number the next session or member is made from.
     next: u64,
-    /// Wrong codes per address, for rate limiting.
-    misses: HashMap<IpAddr, Misses>,
-    /// Open connections per address.
-    connections: HashMap<IpAddr, usize>,
-    /// Open connections in all.
-    open: usize,
+    /// Wrong codes per network, for rate limiting.
+    misses: HashMap<Network, Misses>,
+    /// Wrong codes in all.
+    missed: Misses,
+    /// Open connections per network.
+    connections: HashMap<Network, usize>,
+    /// Every open connection by its number, with who holds it and what waits for it.
+    open: HashMap<u64, (Network, Outbox)>,
+    /// What the states of all sessions take, in bytes.
+    kept: usize,
 }
 
+/// Wrong codes since the window they are counted in opened.
 struct Misses {
     since: Instant,
-    count: u32,
+    count: usize,
 }
 
 struct Session {
+    /// The six digits anyone joins with.
+    code: String,
+    /// The codes the session had before its host removed someone, oldest first. Only a member
+    /// whose connection dropped comes back with one.
+    retired: Vec<Retired>,
     provider: String,
     /// What the session asks of every member by now. It starts empty and only grows, as a
     /// member joining on another provider makes [`CROSS_PROVIDER`] a condition of the session:
@@ -72,23 +152,72 @@ struct Session {
     needs: Vec<String>,
     /// The members in the order they came. The host is always among them unless it is empty.
     members: Vec<Seat>,
-    state: Option<Playback>,
+    /// The members whose connection dropped and who may come back.
+    absent: Vec<Absent>,
+    state: Option<Encoded>,
+    /// Whether `state` has a track, without which Sonora takes a session for a silent one.
+    sounding: bool,
     /// When the last member left, while nobody is in the session.
     emptied: Option<Instant>,
     /// The address that started the session, which counts against its `HOSTED`.
     origin: IpAddr,
 }
 
+/// A code from before the host removed someone.
+struct Retired {
+    code: String,
+    since: Instant,
+    /// Where the people came from who were removed since. They know the code, and could give any
+    /// name with it.
+    removed: Vec<Network>,
+}
+
 struct Seat {
     id: String,
+    /// The name the others see, told apart from every other one in the session.
     name: String,
+    who: Person,
     image: Option<String>,
     provider: Option<String>,
     /// What this member's app said it can do, which decides what the session may ask of
     /// everyone once a later member needs it.
     features: Vec<String>,
     host: bool,
+    /// Until when a state from this member is only its answer to being told the session anew.
+    settling: Option<Instant>,
     outbox: Outbox,
+}
+
+/// Who a member is to a server that knows no accounts.
+struct Person {
+    name: String,
+    from: IpAddr,
+    /// The secret their app sent, which proves who they are.
+    token: Option<String>,
+}
+
+impl Person {
+    /// Whether `other` is the same person. An app that sends no token is only known by the name
+    /// it gives and the address it comes from, which others in the same house can use as well. So
+    /// that is enough to come back to a session, and never to be its host again.
+    fn is(&self, other: &Self) -> bool {
+        match (&self.token, &other.token) {
+            (Some(token), Some(other)) => token == other,
+            (None, None) => {
+                self.name == other.name && Network::of(self.from).eq(Network::of(other.from))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A member whose connection dropped.
+struct Absent {
+    who: Person,
+    /// Whether they hosted the session and can prove it, so that they do again when they are back
+    /// in time.
+    hosted: bool,
+    since: Instant,
 }
 
 impl Seat {
@@ -101,8 +230,8 @@ impl Seat {
 /// The session and member a connection stands for, which it hands back on every later request.
 #[derive(Clone, Debug)]
 pub struct Place {
-    pub code: String,
-    pub member: String,
+    session: u64,
+    member: String,
 }
 
 /// Why a connection was turned away before it opened.
@@ -124,6 +253,8 @@ pub struct Newcomer {
     pub providers: Vec<String>,
     /// What their app said it can do, such as [`CROSS_PROVIDER`].
     pub features: Vec<String>,
+    /// The secret their app is known by when it comes back.
+    pub token: Option<String>,
 }
 
 impl Newcomer {
@@ -147,6 +278,9 @@ impl Hub {
         Self {
             inner: Mutex::default(),
             capacity,
+            kept: KEPT,
+            waiting: WAITING,
+            total: Arc::default(),
         }
     }
 
@@ -158,51 +292,62 @@ impl Hub {
         from: IpAddr,
         outbox: Outbox,
     ) -> Result<Place, Reason> {
-        let origin = address(from);
         let mut inner = self.lock();
-        if inner.sessions.len() >= MAX_SESSIONS {
+        if inner.sessions.len() >= MAX_SESSIONS || inner.kept >= self.kept {
             return Err(Reason::Busy);
         }
-        let hosted = inner
-            .sessions
-            .values()
-            .filter(|session| session.origin == origin)
-            .count();
-        if hosted >= HOSTED {
+        let hosted = |network: Network| {
+            inner
+                .sessions
+                .values()
+                .filter(|session| Network::of(session.origin).any(|origin| origin == network))
+                .count()
+        };
+        if Network::of(from).any(|network| hosted(network) >= network.allowed(HOSTED)) {
             return Err(Reason::TooMany);
         }
-        let code = loop {
-            let code = format!("{:06}", rand::rng().random_range(0..1_000_000));
-            if !inner.sessions.contains_key(&code) {
-                break code;
-            }
-        };
+        let number = inner.number();
+        let code = inner.new_code(number).ok_or(Reason::Busy)?;
         let member = inner.member_id();
         let session = Session {
+            code,
+            retired: Vec::new(),
             provider,
             needs: Vec::new(),
             members: vec![Seat {
                 id: member.clone(),
+                who: Person {
+                    name: newcomer.name.clone(),
+                    from,
+                    token: newcomer.token,
+                },
                 name: newcomer.name,
                 image: newcomer.image,
                 provider: newcomer.provider,
                 features: newcomer.features,
                 host: true,
+                settling: None,
                 outbox,
             }],
+            absent: Vec::new(),
             state: None,
+            sounding: false,
             emptied: None,
-            origin,
+            origin: from,
         };
-        session.welcome(&code, &member);
-        tracing::info!(provider = %session.provider, "session {code} created");
-        inner.sessions.insert(code.clone(), session);
-        Ok(Place { code, member })
+        session.welcome(&member);
+        tracing::info!(provider = %session.provider, "session {number} created");
+        inner.sessions.insert(number, session);
+        Ok(Place {
+            session: number,
+            member,
+        })
     }
 
     /// Adds the sender to the session `code` names, on its own provider where the session can
     /// take one more, and on the session's where it cannot. The first to come back to a session
-    /// that emptied becomes its host.
+    /// that emptied becomes its host, unless the host does within [`GRACE`]. Every refusal counts
+    /// as a wrong code, since it tells a code that leads somewhere from one that does not.
     pub fn join(
         &self,
         code: &str,
@@ -210,21 +355,446 @@ impl Hub {
         from: IpAddr,
         outbox: Outbox,
     ) -> Result<Place, Refusal> {
-        let from = address(from);
         let mut inner = self.lock();
-        if inner
-            .misses
-            .get(&from)
-            .is_some_and(|misses| misses.since.elapsed() < MISS_WINDOW && misses.count >= MISSES)
-        {
+        if inner.guessing(from) {
             return Err((Reason::RateLimited, None));
         }
-        if !inner.sessions.contains_key(code) {
+        let joined = inner.join(code, newcomer, from, outbox);
+        if joined.is_err() {
             inner.miss(from);
-            return Err((Reason::NotFound, None));
         }
-        let member = inner.member_id();
-        let session = inner.sessions.get_mut(code).expect("checked above");
+        joined
+    }
+
+    /// Takes what plays on the member at `place` as the session's and tells every member, the
+    /// sender included, so all of them see the states in one order. A state too large to reach a
+    /// newcomer, or for the room that is left, is turned down, and the session keeps the one it
+    /// has.
+    pub fn share(&self, place: &Place, mut state: Playback, seq: u64) -> Result<(), Reason> {
+        state.at = now();
+        let sounding = state.track.is_some();
+        // whatever takes long is done before the lock
+        let state = Encoded::new(&state).map_err(|_| Reason::Invalid)?;
+        let size = state.size();
+        let told = |state: &Encoded| {
+            encode(&Reply::State {
+                state: state.clone(),
+                by: place.member.clone(),
+                seq,
+            })
+        };
+        let text = told(&state).ok_or(Reason::Invalid)?;
+        // a newer state of the same member says all an older one did, its number included
+        let subject: Arc<str> = place.member.as_str().into();
+        let mut inner = self.lock();
+        let Inner { sessions, kept, .. } = &mut *inner;
+        let Some(session) = sessions.get_mut(&place.session) else {
+            return Ok(());
+        };
+        let Some(seat) = session.seat_mut(&place.member) else {
+            return Ok(());
+        };
+        let settling = seat
+            .settling
+            .take()
+            .is_some_and(|until| Instant::now() < until);
+        let old = session.state.as_ref().map_or(0, Encoded::size);
+        let grown = size > old.max(self.kept / MAX_SESSIONS) && *kept - old + size > self.kept;
+        let refused = size > MAX_STATE || grown;
+        if settling || refused {
+            // the sender still hears its own number back, without which it would pass over
+            // what the others share
+            let kept = match &session.state {
+                Some(kept) => told(kept),
+                None => Encoded::new(&Playback::default())
+                    .ok()
+                    .and_then(|silent| told(&silent)),
+            };
+            if let (Some(text), Some(seat)) = (kept, session.seat(&place.member)) {
+                seat.outbox.update(text, subject);
+            }
+            return match refused {
+                true => Err(Reason::Invalid),
+                false => Ok(()),
+            };
+        }
+        *kept = *kept - old + size;
+        session.state = Some(state);
+        session.sounding = sounding;
+        for seat in &session.members {
+            seat.outbox.update(text.clone(), subject.clone());
+        }
+        Ok(())
+    }
+
+    /// Takes the member at `place` out of its session. A host leaving on purpose ends the
+    /// session for everyone. A host whose connection dropped is stood in for by whoever came
+    /// next. They host the session for good, unless the host's app sent a token and brings it back
+    /// within [`GRACE`].
+    pub fn leave(&self, place: &Place, deliberate: bool) {
+        let mut inner = self.lock();
+        let Some(session) = inner.sessions.get_mut(&place.session) else {
+            return;
+        };
+        let Some(at) = session
+            .members
+            .iter()
+            .position(|seat| seat.id == place.member)
+        else {
+            return;
+        };
+        let hosted = session.hosts(&place.member);
+        let seat = session.members.remove(at);
+        if hosted && deliberate {
+            for seat in &session.members {
+                seat.outbox.send(&Reply::Ended);
+            }
+            inner.close(place.session);
+            tracing::info!("session {} ended by its host", place.session);
+            return;
+        }
+        // a client may be back on a new connection before its old one is known to be gone
+        let back = session
+            .members
+            .iter()
+            .position(|other| other.who.is(&seat.who));
+        let proven = seat.who.token.is_some();
+        if !deliberate && back.is_none() {
+            session.remember(seat.who, hosted && proven);
+        }
+        if session.members.is_empty() {
+            session.emptied = Some(Instant::now());
+            tracing::info!("session {} emptied", place.session);
+            return;
+        }
+        if seat.host {
+            let next = back.filter(|_| proven).unwrap_or(0);
+            session.members[next].host = true;
+        }
+        session.announce_members(None);
+    }
+
+    /// Notes that the member at `place` listens on `provider` now and tells everyone. Moving to
+    /// another provider than the session's makes [`CROSS_PROVIDER`] a condition of the session,
+    /// the way joining on one does, and is turned down where a member could not follow.
+    pub fn listens(&self, place: &Place, provider: String) {
+        let mut inner = self.lock();
+        let Some(session) = inner.sessions.get_mut(&place.session) else {
+            return;
+        };
+        if !session
+            .members
+            .iter()
+            .any(|seat| seat.id == place.member && seat.provider.as_ref() != Some(&provider))
+        {
+            return;
+        }
+        let elsewhere = provider != session.provider;
+        if elsewhere
+            && !session.asks(CROSS_PROVIDER)
+            && !session.members.iter().all(|seat| seat.can(CROSS_PROVIDER))
+        {
+            tracing::info!(
+                "session {} keeps to {}, a member cannot match songs across providers",
+                place.session,
+                session.provider
+            );
+            return;
+        }
+        if elsewhere && !session.asks(CROSS_PROVIDER) {
+            session.needs.push(CROSS_PROVIDER.to_owned());
+            tracing::info!("session {} now spans several providers", place.session);
+        }
+        if let Some(seat) = session
+            .members
+            .iter_mut()
+            .find(|seat| seat.id == place.member)
+        {
+            seat.provider = Some(provider);
+        }
+        session.announce_members(None);
+    }
+
+    /// Takes `member` out of the session when the member at `place` hosts it, and tells them so.
+    /// The session gets a new code, since the one they know would let them back in, and the
+    /// others are told the session anew to learn it. Nobody from where they came from gets in
+    /// with an old code any more, since they could come as somebody else from there. A request
+    /// from anyone else, or about the host itself, changes nothing.
+    pub fn kick(&self, place: &Place, member: &str) {
+        let mut inner = self.lock();
+        let Some(session) = inner.sessions.get_mut(&place.session) else {
+            return;
+        };
+        if !session.hosts(&place.member) || member == place.member {
+            return;
+        }
+        let Some(at) = session.members.iter().position(|seat| seat.id == member) else {
+            return;
+        };
+        let seat = session.members.remove(at);
+        seat.outbox.send(&Reply::Kicked);
+        let code = inner.new_code(place.session);
+        let Inner {
+            sessions, codes, ..
+        } = &mut *inner;
+        let session = sessions
+            .get_mut(&place.session)
+            .expect("found above under the same lock");
+        if let Some(code) = code {
+            if session.retired.len() >= RETIRED {
+                codes.remove(&session.retired.remove(0).code);
+            }
+            session.retired.push(Retired {
+                code: std::mem::replace(&mut session.code, code),
+                since: Instant::now(),
+                removed: Vec::new(),
+            });
+        }
+        let network = Network::whole(seat.who.from);
+        for retired in &mut session.retired {
+            if !retired.removed.contains(&network) {
+                retired.removed.push(network);
+            }
+        }
+        // told of a session in which nothing plays, an app shares what it plays itself. Only the
+        // host's word counts then, so removing someone starts nobody else's music
+        if !session.sounding {
+            let until = Instant::now() + SETTLE;
+            for seat in session.members.iter_mut().filter(|seat| !seat.host) {
+                seat.settling = Some(until);
+            }
+        }
+        for seat in &session.members {
+            session.welcome(&seat.id);
+        }
+        tracing::info!(
+            members = session.members.len(),
+            "session {} lost a member to its host",
+            place.session
+        );
+    }
+
+    /// Lets one more connection in from `from`, unless the server is full or a network it comes
+    /// from holds as many open as it may. The connection counts until the admission is dropped.
+    pub fn admit(self: &Arc<Self>, from: IpAddr) -> Result<Admission, Turned> {
+        let mut inner = self.lock();
+        if inner.open.len() >= self.capacity {
+            return Err(Turned::Full);
+        }
+        let full = |network: Network| {
+            inner
+                .connections
+                .get(&network)
+                .is_some_and(|open| *open >= network.allowed(CONNECTIONS))
+        };
+        if Network::of(from).any(full) {
+            return Err(Turned::Address);
+        }
+        for network in Network::of(from) {
+            *inner.connections.entry(network).or_default() += 1;
+        }
+        let number = inner.number();
+        let outbox = Outbox::counted(self.total.clone());
+        inner
+            .open
+            .insert(number, (Network::whole(from), outbox.clone()));
+        Ok(Admission {
+            hub: self.clone(),
+            number,
+            from,
+            outbox,
+        })
+    }
+
+    /// Hangs up on clients while more waits for all of them together than the server holds. Whoever
+    /// leaves the most waiting over all their connections loses the fullest one first, so nobody
+    /// is cut off to make room for somebody who takes more. Costs next to nothing while there is
+    /// room.
+    pub fn relieve(&self) {
+        if self.total.load(Relaxed) <= self.waiting {
+            return;
+        }
+        let inner = self.lock();
+        let mut left = self.total.load(Relaxed);
+        // somebody else may have made room meanwhile
+        if left <= self.waiting {
+            return;
+        }
+        let mut parties: HashMap<Network, (usize, Vec<(usize, u64)>)> = HashMap::new();
+        for (number, (network, outbox)) in &inner.open {
+            let size = outbox.size();
+            if size > 0 {
+                let (total, connections) = parties.entry(*network).or_default();
+                *total += size;
+                connections.push((size, *number));
+            }
+        }
+        let mut parties: BinaryHeap<_> = parties
+            .into_values()
+            .map(|(total, mut connections)| {
+                connections.sort_unstable();
+                (total, connections)
+            })
+            .collect();
+        let mut closed = 0;
+        while left > self.waiting / 4 * 3
+            && let Some((total, mut connections)) = parties.pop()
+        {
+            let Some((size, number)) = connections.pop() else {
+                continue;
+            };
+            inner.open[&number].1.give_up();
+            closed += 1;
+            left = left.saturating_sub(size);
+            parties.push((total - size, connections));
+        }
+        tracing::warn!("too much waits to be read, hung up on {closed} clients");
+    }
+
+    /// Forgets sessions nobody came back to, codes out of use and misses old enough not to count.
+    pub fn sweep(&self) {
+        let mut inner = self.lock();
+        let gone: Vec<u64> = inner
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                session
+                    .emptied
+                    .is_some_and(|emptied| emptied.elapsed() >= LINGER)
+            })
+            .map(|(number, _)| *number)
+            .collect();
+        for number in &gone {
+            inner.close(*number);
+        }
+        let Inner {
+            sessions,
+            codes,
+            misses,
+            ..
+        } = &mut *inner;
+        for session in sessions.values_mut() {
+            session.retired.retain(|retired| {
+                let kept = retired.since.elapsed() < LINGER;
+                if !kept {
+                    codes.remove(&retired.code);
+                }
+                kept
+            });
+        }
+        misses.retain(|_, misses| misses.recent() > 0);
+        if !gone.is_empty() {
+            tracing::info!(
+                live = sessions.len(),
+                "{} empty sessions closed",
+                gone.len()
+            );
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Default for Misses {
+    fn default() -> Self {
+        Self {
+            since: Instant::now(),
+            count: 0,
+        }
+    }
+}
+
+impl Misses {
+    /// How many there were within the window that is still open.
+    fn recent(&self) -> usize {
+        match self.since.elapsed() < MISS_WINDOW {
+            true => self.count,
+            false => 0,
+        }
+    }
+
+    fn add(&mut self) {
+        if self.since.elapsed() >= MISS_WINDOW {
+            *self = Self::default();
+        }
+        self.count += 1;
+    }
+}
+
+impl Inner {
+    fn number(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    fn member_id(&mut self) -> String {
+        format!("m{}", self.number())
+    }
+
+    /// Hands out a code nobody has yet and lets it lead to `session`, or `None` when hardly any
+    /// is left.
+    fn new_code(&mut self, session: u64) -> Option<String> {
+        let code = (0..TRIES)
+            .map(|_| format!("{:06}", rand::rng().random_range(0..CODES)))
+            .find(|code| !self.codes.contains_key(code))?;
+        self.codes.insert(code.clone(), session);
+        Some(code)
+    }
+
+    /// Forgets the session and every code that leads to it.
+    fn close(&mut self, number: u64) {
+        if let Some(session) = self.sessions.remove(&number) {
+            self.kept -= session.state.as_ref().map_or(0, Encoded::size);
+            self.codes.remove(&session.code);
+            for retired in &session.retired {
+                self.codes.remove(&retired.code);
+            }
+        }
+    }
+
+    /// Whether so many codes from around `from` were wrong that it is only trying them out.
+    fn guessing(&self, from: IpAddr) -> bool {
+        let each = match self.missed.recent() > STRAIN {
+            true => STRAINED_MISSES,
+            false => MISSES,
+        };
+        Network::of(from).any(|network| {
+            self.misses
+                .get(&network)
+                .is_some_and(|misses| misses.recent() >= network.allowed(each))
+        })
+    }
+
+    fn miss(&mut self, from: IpAddr) {
+        self.missed.add();
+        for network in Network::of(from) {
+            self.misses.entry(network).or_default().add();
+        }
+    }
+
+    fn join(
+        &mut self,
+        code: &str,
+        mut newcomer: Newcomer,
+        from: IpAddr,
+        outbox: Outbox,
+    ) -> Result<Place, Refusal> {
+        let who = Person {
+            name: newcomer.name.clone(),
+            from,
+            token: newcomer.token.take(),
+        };
+        let member = self.member_id();
+        let (number, session) = self
+            .codes
+            .get(code)
+            .and_then(|number| Some((*number, self.sessions.get_mut(number)?)))
+            .filter(|(_, session)| session.lets_in(code, &who))
+            .ok_or((Reason::NotFound, None))?;
         if session.members.len() >= MAX_MEMBERS {
             return Err((Reason::Full, None));
         }
@@ -246,236 +816,36 @@ impl Hub {
         }
         if on_its_own && !session.asks(CROSS_PROVIDER) {
             session.needs.push(CROSS_PROVIDER.to_owned());
-            tracing::info!("session {code} now spans several providers");
+            tracing::info!("session {number} now spans several providers");
+        }
+        let hosts = session
+            .missing(&who)
+            .map(|at| session.absent.remove(at))
+            .is_some_and(|absent| absent.hosted && absent.since.elapsed() < GRACE);
+        if hosts {
+            for seat in &mut session.members {
+                seat.host = false;
+            }
         }
         session.members.push(Seat {
             id: member.clone(),
-            name: newcomer.name,
+            name: session.distinct(&newcomer.name),
+            who,
             image: newcomer.image,
             provider: newcomer.provider,
             features: newcomer.features,
-            host: session.members.is_empty(),
+            host: hosts || session.members.is_empty(),
+            settling: None,
             outbox,
         });
         session.emptied = None;
-        session.welcome(code, &member);
+        session.welcome(&member);
         session.announce_members(Some(&member));
-        tracing::info!(members = session.members.len(), "session {code} joined");
+        tracing::info!(members = session.members.len(), "session {number} joined");
         Ok(Place {
-            code: code.to_owned(),
+            session: number,
             member,
         })
-    }
-
-    /// Takes what plays on the member at `place` as the session's and tells every member, the
-    /// sender included, so all of them see the states in one order. Local files are left out, and
-    /// a local track playing stands for nothing shared.
-    pub fn share(&self, place: &Place, mut state: Playback, seq: u64) {
-        let mut inner = self.lock();
-        let Some(session) = inner.sessions.get_mut(&place.code) else {
-            return;
-        };
-        if !session.members.iter().any(|seat| seat.id == place.member) {
-            return;
-        }
-        if state.track.as_ref().is_some_and(local) {
-            state.track = None;
-        }
-        // the hand-queued marks follow their tracks as local files drop out
-        let (upcoming, queued): (Vec<_>, Vec<_>) = std::mem::take(&mut state.upcoming)
-            .into_iter()
-            .enumerate()
-            .filter(|(_, track)| !local(track))
-            .take(MAX_UPCOMING)
-            .map(|(index, track)| (track, state.queued.contains(&index)))
-            .unzip();
-        state.upcoming = upcoming;
-        state
-            .track
-            .iter_mut()
-            .chain(&mut state.upcoming)
-            .for_each(screen);
-        state.queued = queued
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, queued)| queued.then_some(index))
-            .collect();
-        state.at = now();
-        session.state = Some(state.clone());
-        session.broadcast(
-            &Reply::State {
-                state,
-                by: place.member.clone(),
-                seq,
-            },
-            None,
-        );
-    }
-
-    /// Takes the member at `place` out of its session. A host leaving on purpose ends the
-    /// session for everyone, while a host whose connection dropped hands over to whoever came
-    /// next.
-    pub fn leave(&self, place: &Place, deliberate: bool) {
-        let mut inner = self.lock();
-        let Some(session) = inner.sessions.get_mut(&place.code) else {
-            return;
-        };
-        let Some(at) = session
-            .members
-            .iter()
-            .position(|seat| seat.id == place.member)
-        else {
-            return;
-        };
-        let seat = session.members.remove(at);
-        if seat.host && deliberate {
-            session.broadcast(&Reply::Ended, None);
-            inner.sessions.remove(&place.code);
-            tracing::info!("session {} ended by its host", place.code);
-            return;
-        }
-        if session.members.is_empty() {
-            session.emptied = Some(Instant::now());
-            tracing::info!("session {} emptied", place.code);
-            return;
-        }
-        if seat.host {
-            session.members[0].host = true;
-        }
-        session.announce_members(None);
-    }
-
-    /// Notes that the member at `place` listens on `provider` now and tells everyone. Moving to
-    /// another provider than the session's makes [`CROSS_PROVIDER`] a condition of the session,
-    /// the way joining on one does, and is turned down where a member could not follow.
-    pub fn listens(&self, place: &Place, provider: String) {
-        let mut inner = self.lock();
-        let Some(session) = inner.sessions.get_mut(&place.code) else {
-            return;
-        };
-        if !session
-            .members
-            .iter()
-            .any(|seat| seat.id == place.member && seat.provider.as_ref() != Some(&provider))
-        {
-            return;
-        }
-        let elsewhere = provider != session.provider;
-        if elsewhere
-            && !session.asks(CROSS_PROVIDER)
-            && !session.members.iter().all(|seat| seat.can(CROSS_PROVIDER))
-        {
-            tracing::info!(
-                "session {} keeps to {}, a member cannot match songs across providers",
-                place.code,
-                session.provider
-            );
-            return;
-        }
-        if elsewhere && !session.asks(CROSS_PROVIDER) {
-            session.needs.push(CROSS_PROVIDER.to_owned());
-            tracing::info!("session {} now spans several providers", place.code);
-        }
-        if let Some(seat) = session
-            .members
-            .iter_mut()
-            .find(|seat| seat.id == place.member)
-        {
-            seat.provider = Some(provider);
-        }
-        session.announce_members(None);
-    }
-
-    /// Takes `member` out of the session when the member at `place` hosts it, and tells them so.
-    /// A request from anyone else, or about the host itself, changes nothing.
-    pub fn kick(&self, place: &Place, member: &str) {
-        let mut inner = self.lock();
-        let Some(session) = inner.sessions.get_mut(&place.code) else {
-            return;
-        };
-        let hosting = session
-            .members
-            .iter()
-            .any(|seat| seat.id == place.member && seat.host);
-        if !hosting || member == place.member {
-            return;
-        }
-        let Some(at) = session.members.iter().position(|seat| seat.id == member) else {
-            return;
-        };
-        let seat = session.members.remove(at);
-        send(&seat.outbox, &Reply::Kicked);
-        session.announce_members(None);
-        tracing::info!(
-            members = session.members.len(),
-            "session {} lost a member to its host",
-            place.code
-        );
-    }
-
-    /// Lets one more connection in from `from`, unless the server is full or that address holds
-    /// `CONNECTIONS` open already. The connection counts until the admission is dropped.
-    pub fn admit(self: &Arc<Self>, from: IpAddr) -> Result<Admission, Turned> {
-        let from = address(from);
-        let mut inner = self.lock();
-        if inner.open >= self.capacity {
-            return Err(Turned::Full);
-        }
-        let open = inner.connections.entry(from).or_default();
-        if *open >= CONNECTIONS {
-            return Err(Turned::Address);
-        }
-        *open += 1;
-        inner.open += 1;
-        Ok(Admission {
-            hub: self.clone(),
-            from,
-        })
-    }
-
-    /// Forgets sessions nobody came back to and misses old enough not to count.
-    pub fn sweep(&self) {
-        let mut inner = self.lock();
-        let before = inner.sessions.len();
-        inner.sessions.retain(|_, session| {
-            session
-                .emptied
-                .is_none_or(|emptied| emptied.elapsed() < LINGER)
-        });
-        inner
-            .misses
-            .retain(|_, misses| misses.since.elapsed() < MISS_WINDOW);
-        let gone = before - inner.sessions.len();
-        if gone > 0 {
-            tracing::info!(live = inner.sessions.len(), "{gone} empty sessions closed");
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
-impl Inner {
-    fn member_id(&mut self) -> String {
-        self.next += 1;
-        format!("m{}", self.next)
-    }
-
-    fn miss(&mut self, from: IpAddr) {
-        let misses = self.misses.entry(from).or_insert(Misses {
-            since: Instant::now(),
-            count: 0,
-        });
-        if misses.since.elapsed() >= MISS_WINDOW {
-            *misses = Misses {
-                since: Instant::now(),
-                count: 0,
-            };
-        }
-        misses.count += 1;
     }
 }
 
@@ -483,6 +853,77 @@ impl Session {
     /// Whether the session asks `feature` of every member.
     fn asks(&self, feature: &str) -> bool {
         self.needs.iter().any(|asked| asked == feature)
+    }
+
+    fn seat(&self, member: &str) -> Option<&Seat> {
+        self.members.iter().find(|seat| seat.id == member)
+    }
+
+    fn seat_mut(&mut self, member: &str) -> Option<&mut Seat> {
+        self.members.iter_mut().find(|seat| seat.id == member)
+    }
+
+    /// Whether `member` hosts the session rather than standing in for a host who may be back any
+    /// moment. Whoever stands in moves the session on like a host, but neither ends it nor
+    /// removes anybody.
+    fn hosts(&self, member: &str) -> bool {
+        self.seat(member).is_some_and(|seat| seat.host)
+            && !self
+                .absent
+                .iter()
+                .any(|absent| absent.hosted && absent.since.elapsed() < GRACE)
+    }
+
+    /// Whether `who` gets in with `code`. One from before somebody was removed is good for a member
+    /// who was not told the new one: their connection dropped, whether the server knows it
+    /// already or still counts the old one.
+    fn lets_in(&self, code: &str, who: &Person) -> bool {
+        let network = Network::whole(who.from);
+        let known =
+            || self.missing(who).is_some() || self.members.iter().any(|seat| seat.who.is(who));
+        let good = |retired: &Retired| retired.code == code && !retired.removed.contains(&network);
+        self.code == code || (self.retired.iter().any(good) && known())
+    }
+
+    /// Where among the absent `who` is, if they may still come back.
+    fn missing(&self, who: &Person) -> Option<usize> {
+        self.absent
+            .iter()
+            .position(|absent| absent.who.is(who) && absent.since.elapsed() < LINGER)
+    }
+
+    /// Keeps in mind that the connection of `who` dropped.
+    fn remember(&mut self, who: Person, hosted: bool) {
+        self.absent.retain(|absent| {
+            absent.since.elapsed() < LINGER && (absent.hosted || !absent.who.is(&who))
+        });
+        // people coming and going must not push out the host
+        if self.absent.len() >= MAX_MEMBERS
+            && let Some(at) = self.absent.iter().position(|absent| !absent.hosted)
+        {
+            self.absent.remove(at);
+        }
+        self.absent.push(Absent {
+            who,
+            hosted,
+            since: Instant::now(),
+        });
+    }
+
+    /// `name` as the others see it, with a number behind it where somebody goes by it already.
+    fn distinct(&self, name: &str) -> String {
+        let taken = |name: &str| {
+            self.members
+                .iter()
+                .any(|seat| clean::alike(&seat.name, name))
+        };
+        let mut shown = name.to_owned();
+        let mut number = 2;
+        while taken(&shown) {
+            shown = format!("{name} ({number})");
+            number += 1;
+        }
+        shown
     }
 
     fn members(&self) -> Vec<Member> {
@@ -499,10 +940,10 @@ impl Session {
             .collect()
     }
 
-    /// Tells `member`, who just came, everything about the session.
-    fn welcome(&self, code: &str, member: &str) {
+    /// Tells `member` everything about the session.
+    fn welcome(&self, member: &str) {
         let reply = Reply::Joined {
-            code: code.to_owned(),
+            code: self.code.clone(),
             provider: self.provider.clone(),
             needs: self.needs.clone(),
             you: member.to_owned(),
@@ -510,39 +951,35 @@ impl Session {
             state: self.state.clone(),
             now: now(),
         };
-        if let Some(seat) = self.members.iter().find(|seat| seat.id == member) {
-            send(&seat.outbox, &reply);
+        if let Some(seat) = self.seat(member) {
+            seat.outbox.send(&reply);
         }
     }
 
     /// Tells everyone but `except` who is in the session and what it asks of them.
     fn announce_members(&self, except: Option<&str>) {
-        self.broadcast(
-            &Reply::Members {
-                members: self.members(),
-                needs: self.needs.clone(),
-            },
-            except,
-        );
-    }
-
-    /// Sends `reply` to every member but `except`.
-    fn broadcast(&self, reply: &Reply, except: Option<&str>) {
-        let Some(text) = encode(reply) else {
+        let reply = Reply::Members {
+            members: self.members(),
+            needs: self.needs.clone(),
+        };
+        let Some(text) = encode(&reply) else {
             return;
         };
+        let subject: Arc<str> = "members".into();
         for seat in &self.members {
             if Some(seat.id.as_str()) != except {
-                deliver(&seat.outbox, text.clone());
+                seat.outbox.update(text.clone(), subject.clone());
             }
         }
     }
 }
 
-/// Sends one reply to one connection.
-pub fn send(outbox: &Outbox, reply: &Reply) {
-    if let Some(text) = encode(reply) {
-        deliver(outbox, text);
+impl Outbox {
+    /// Leaves one reply for the connection.
+    pub fn send(&self, reply: &Reply) {
+        if let Some(text) = encode(reply) {
+            self.deliver(text);
+        }
     }
 }
 
@@ -563,89 +1000,33 @@ fn encode(reply: &Reply) -> Option<Arc<str>> {
     }
 }
 
-/// Queues `text` for a connection. One too slow to keep up loses the message rather than
-/// holding up everyone else.
-fn deliver(outbox: &Outbox, text: Arc<str>) {
-    if let Err(mpsc::error::TrySendError::Full(_)) = outbox.try_send(text) {
-        tracing::warn!("a client is not keeping up, a message was dropped");
-    }
-}
-
-/// Whether a track is a file on its sharer's disk.
-fn local(track: &Value) -> bool {
-    track
-        .get("id")
-        .and_then(Value::as_str)
-        .is_some_and(|id| id.starts_with(LOCAL_PREFIX))
-}
-
-/// Takes the pictures off a track that do not lie on the web behind https. Every member's app
-/// loads them unasked, and would open a file or an address on its own network the same way.
-/// An `added_by` that is no object goes whole, since an app reads a list as one too.
-fn screen(track: &mut Value) {
-    let Some(track) = track.as_object_mut() else {
-        return;
-    };
-    drop_unsafe(track, "cover");
-    match track.get_mut("added_by") {
-        Some(Value::Object(person)) => drop_unsafe(person, "avatar"),
-        Some(_) => {
-            track.remove("added_by");
-        }
-        None => {}
-    }
-}
-
-/// Removes the picture `fields` holds under `key` unless it is an https address.
-fn drop_unsafe(fields: &mut Map<String, Value>, key: &str) {
-    if !fields.get(key).and_then(Value::as_str).is_some_and(secure) {
-        fields.remove(key);
-    }
-}
-
-/// Whether a picture's address may be passed on to the other members.
-pub fn secure(address: &str) -> bool {
-    address.starts_with("https://")
-}
-
 /// One open connection, counted against its address until it is dropped.
 pub struct Admission {
     hub: Arc<Hub>,
+    number: u64,
     from: IpAddr,
+    /// Where the replies for the connection go.
+    pub outbox: Outbox,
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
         let mut inner = self.hub.lock();
-        inner.open = inner.open.saturating_sub(1);
-        if let Some(open) = inner.connections.get_mut(&self.from) {
-            *open = open.saturating_sub(1);
-            if *open == 0 {
-                inner.connections.remove(&self.from);
+        inner.open.remove(&self.number);
+        for network in Network::of(self.from) {
+            if let Some(open) = inner.connections.get_mut(&network) {
+                *open = open.saturating_sub(1);
+                if *open == 0 {
+                    inner.connections.remove(&network);
+                }
             }
         }
     }
 }
 
-/// The address limits count against: an IPv4 address as it is, and an IPv6 one by its `/64`,
-/// since a single network hands out the rest of it freely.
-fn address(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => {
-                let mut segments = v6.segments();
-                segments[4..].fill(0);
-                IpAddr::V6(std::net::Ipv6Addr::from(segments))
-            }
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -654,7 +1035,7 @@ mod tests {
     }
 
     fn outbox() -> Outbox {
-        mpsc::channel(16).0
+        Outbox::default()
     }
 
     fn here() -> IpAddr {
@@ -673,6 +1054,7 @@ mod tests {
                 true => vec![CROSS_PROVIDER.to_owned()],
                 false => Vec::new(),
             },
+            token: None,
         }
     }
 
@@ -684,22 +1066,32 @@ mod tests {
             here(),
             outbox(),
         )
-        .expect("the session opens")
-        .code
+        .expect("the session opens");
+        code(hub)
+    }
+
+    /// The code of the one session there is.
+    fn code(hub: &Arc<Hub>) -> String {
+        let inner = hub.lock();
+        inner.sessions.values().next().unwrap().code.clone()
+    }
+
+    /// Changes the one session there is.
+    fn with<T>(hub: &Arc<Hub>, change: impl FnOnce(&mut Session) -> T) -> T {
+        change(hub.lock().sessions.values_mut().next().unwrap())
     }
 
     /// What the session asks of its members.
-    fn needs(hub: &Arc<Hub>, code: &str) -> Vec<String> {
-        hub.lock().sessions[code].needs.clone()
+    fn needs(hub: &Arc<Hub>) -> Vec<String> {
+        with(hub, |session| session.needs.clone())
     }
 
     /// Which provider each member listens on, in the order they came.
-    fn listening(hub: &Arc<Hub>, code: &str) -> Vec<Option<String>> {
-        hub.lock().sessions[code]
-            .members
-            .iter()
-            .map(|seat| seat.provider.clone())
-            .collect()
+    fn listening(hub: &Arc<Hub>) -> Vec<Option<String>> {
+        with(hub, |session| {
+            let seats = session.members.iter();
+            seats.map(|seat| seat.provider.clone()).collect()
+        })
     }
 
     /// A session asks nothing of its members while they all listen on its own provider, so an
@@ -715,7 +1107,7 @@ mod tests {
             outbox(),
         )
         .expect("the member joins");
-        assert_eq!(needs(&hub, &code), Vec::<String>::new());
+        assert_eq!(needs(&hub), Vec::<String>::new());
     }
 
     /// A member listening elsewhere keeps its own provider and makes matching a condition of
@@ -731,9 +1123,9 @@ mod tests {
             outbox(),
         )
         .expect("the member joins");
-        assert_eq!(needs(&hub, &code), vec![CROSS_PROVIDER.to_owned()]);
+        assert_eq!(needs(&hub), vec![CROSS_PROVIDER.to_owned()]);
         assert_eq!(
-            listening(&hub, &code),
+            listening(&hub),
             vec![Some("spotify".to_owned()), Some("deezer".to_owned())]
         );
     }
@@ -773,7 +1165,7 @@ mod tests {
             outbox(),
         )
         .expect("the member joins");
-        assert_eq!(needs(&hub, &code), Vec::<String>::new());
+        assert_eq!(needs(&hub), Vec::<String>::new());
     }
 
     /// Nothing is left to listen on: another provider, no account for the session's, and a
@@ -806,9 +1198,9 @@ mod tests {
             )
             .expect("the member joins");
         hub.listens(&place, "deezer".to_owned());
-        assert_eq!(needs(&hub, &code), vec![CROSS_PROVIDER.to_owned()]);
+        assert_eq!(needs(&hub), vec![CROSS_PROVIDER.to_owned()]);
         assert_eq!(
-            listening(&hub, &code),
+            listening(&hub),
             vec![Some("spotify".to_owned()), Some("deezer".to_owned())]
         );
     }
@@ -828,9 +1220,9 @@ mod tests {
             )
             .expect("the member joins");
         hub.listens(&place, "deezer".to_owned());
-        assert_eq!(needs(&hub, &code), Vec::<String>::new());
+        assert_eq!(needs(&hub), Vec::<String>::new());
         assert_eq!(
-            listening(&hub, &code),
+            listening(&hub),
             vec![Some("spotify".to_owned()), Some("spotify".to_owned())]
         );
     }
@@ -846,59 +1238,547 @@ mod tests {
         assert!(matches!(refused, Err((Reason::Provider, Some(_)))));
     }
 
-    /// Every member's app loads what a shared track names, so a file or a plain http address on
-    /// it reaches nobody, whether the song plays or waits.
-    #[test]
-    fn a_shared_track_carries_only_https_pictures() {
-        let hub = hub();
-        let place = hub
-            .create(
-                newcomer("spotify", &["spotify"], true),
-                "spotify".to_owned(),
-                here(),
-                outbox(),
-            )
-            .expect("the session opens");
-        let song = |address: Value| {
-            json!({
-                "id": "a",
-                "name": "Blue Monday",
-                "cover": address,
-                "added_by": { "id": "b", "name": "Someone", "avatar": address },
-            })
-        };
-        let bare = json!({
-            "id": "a",
-            "name": "Blue Monday",
-            "added_by": { "id": "b", "name": "Someone" },
-        });
-        let good = song(json!("https://i.scdn.co/image/a"));
-        for bad in [
-            json!("file:///dev/zero"),
-            json!("file://\\\\evil.example\\share\\a.png"),
-            json!("http://192.168.1.1/a"),
-            json!(["https://i.scdn.co/image/a"]),
-        ] {
-            let state = Playback {
-                track: Some(song(bad.clone())),
-                upcoming: vec![good.clone(), song(bad)],
-                queued: Vec::new(),
-                playing: true,
-                position: 0,
-                at: 0,
-            };
-            hub.share(&place, state, 1);
-            let shared = hub.lock().sessions[&place.code].state.clone().unwrap();
-            assert_eq!(shared.track.as_ref(), Some(&bare));
-            assert_eq!(shared.upcoming, vec![good.clone(), bare.clone()]);
+    /// Someone in the one session there is, with everything they are told.
+    struct Guest {
+        place: Place,
+        outbox: Outbox,
+    }
+
+    impl Guest {
+        fn named(name: &str) -> Newcomer {
+            Newcomer {
+                name: name.to_owned(),
+                ..newcomer("spotify", &["spotify"], true)
+            }
+        }
+
+        /// Someone whose app sends a token, which is made of the first letter of `name`.
+        fn proven(name: &str) -> Newcomer {
+            Newcomer {
+                token: clean::token(Some(name[..1].repeat(32))),
+                ..Self::named(name)
+            }
+        }
+
+        fn hosting(hub: &Arc<Hub>, name: &str, from: &str) -> Self {
+            Self::opening(hub, Self::named(name), from)
+        }
+
+        fn opening(hub: &Arc<Hub>, newcomer: Newcomer, from: &str) -> Self {
+            let outbox = Outbox::default();
+            let from = from.parse().unwrap();
+            let place = hub.create(newcomer, "spotify".to_owned(), from, outbox.clone());
+            Self {
+                place: place.expect("the session opens"),
+                outbox,
+            }
+        }
+
+        fn joining(hub: &Arc<Hub>, code: &str, name: &str, from: &str) -> Result<Self, Reason> {
+            Self::coming(hub, code, Self::named(name), from)
+        }
+
+        fn coming(
+            hub: &Arc<Hub>,
+            code: &str,
+            newcomer: Newcomer,
+            from: &str,
+        ) -> Result<Self, Reason> {
+            let outbox = Outbox::default();
+            let place = hub.join(code, newcomer, from.parse().unwrap(), outbox.clone());
+            let place = place.map_err(|(reason, _)| reason)?;
+            Ok(Self { place, outbox })
+        }
+
+        /// The last thing they were told of the kind `kind`.
+        fn last(&mut self, kind: &str) -> Value {
+            let heard = self.outbox.heard().into_iter().rev();
+            let mut heard = heard.filter(|reply| reply["type"] == kind);
+            heard.next().unwrap_or_default()
         }
     }
 
-    /// An app reads a list as a person too, so one cannot carry a picture past the server.
+    const ANNA: &str = "203.0.113.1";
+    const BEN: &str = "203.0.113.2";
+    const CARL: &str = "203.0.113.3";
+
+    fn hosts(hub: &Arc<Hub>) -> Vec<String> {
+        with(hub, |session| {
+            let hosts = session.members.iter().filter(|seat| seat.host);
+            hosts.map(|seat| seat.name.clone()).collect()
+        })
+    }
+
+    fn playing(id: &str) -> Playback {
+        serde_json::from_value(json!({ "track": { "id": id }, "playing": true, "position": 0 }))
+            .unwrap()
+    }
+
     #[test]
-    fn a_person_sent_as_a_list_is_dropped() {
-        let mut track = json!({ "id": "a", "added_by": ["b", "Someone", "file:///dev/zero"] });
-        screen(&mut track);
-        assert_eq!(track, json!({ "id": "a" }));
+    fn a_host_who_comes_back_in_time_still_hosts() {
+        let hub = hub();
+        let anna = Guest::opening(&hub, Guest::proven("Anna"), ANNA);
+        let ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        let carl = Guest::joining(&hub, &code(&hub), "Carl", CARL).unwrap();
+        hub.leave(&anna.place, false);
+        // someone has to move the session on meanwhile, but not to end it or remove anybody
+        assert_eq!(hosts(&hub), ["Ben"]);
+        hub.kick(&ben.place, &carl.place.member);
+        assert_eq!(with(&hub, |session| session.members.len()), 2);
+        hub.leave(&ben.place, true);
+        assert_eq!(hosts(&hub), ["Carl"]);
+        // the name and the address are not enough, and with the token they do not matter
+        Guest::joining(&hub, &code(&hub), "Anna", ANNA).unwrap();
+        assert_eq!(hosts(&hub), ["Carl"]);
+        Guest::coming(&hub, &code(&hub), Guest::proven("Anna K"), BEN).unwrap();
+        assert_eq!(hosts(&hub), ["Anna K"]);
+    }
+
+    /// An app without a token cannot be told from another one in the same house that gives the
+    /// same name, whether that was there before or came after.
+    #[test]
+    fn nobody_takes_the_hosts_seat_by_their_name() {
+        for before in [true, false] {
+            let hub = hub();
+            let anna = Guest::hosting(&hub, "Anna", ANNA);
+            let ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+            let namesake = || Guest::joining(&hub, &code(&hub), "Anna", ANNA).unwrap();
+            let guest = before.then(namesake);
+            hub.leave(&anna.place, false);
+            let guest = guest.unwrap_or_else(namesake);
+            assert_eq!(hosts(&hub), ["Ben"]);
+            hub.kick(&guest.place, &ben.place.member);
+            hub.leave(&guest.place, true);
+            assert_eq!(with(&hub, |session| session.members.len()), 1);
+            // whoever took over hosts for good
+            Guest::joining(&hub, &code(&hub), "Anna", ANNA).unwrap();
+            assert_eq!(hosts(&hub), ["Ben"]);
+            hub.leave(&ben.place, true);
+            assert!(hub.lock().sessions.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_token_is_told_to_nobody() {
+        let hub = hub();
+        let mut anna = Guest::opening(&hub, Guest::proven("Anna"), ANNA);
+        let mut ben = Guest::coming(&hub, &code(&hub), Guest::proven("Ben"), BEN).unwrap();
+        hub.kick(&anna.place, &ben.place.member);
+        for guest in [&mut anna, &mut ben] {
+            let heard = Value::from(guest.outbox.heard()).to_string();
+            assert!(heard.contains("joined") && !heard.contains("AAAA") && !heard.contains("BBBB"));
+        }
+    }
+
+    #[test]
+    fn whoever_stood_in_hosts_once_the_host_stayed_away() {
+        let hub = hub();
+        let anna = Guest::opening(&hub, Guest::proven("Anna"), ANNA);
+        let ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        hub.leave(&anna.place, false);
+        with(&hub, |session| session.absent[0].since -= GRACE);
+        let anna = Guest::coming(&hub, &code(&hub), Guest::proven("Anna"), ANNA).unwrap();
+        assert_eq!(hosts(&hub), ["Ben"]);
+        hub.kick(&ben.place, &anna.place.member);
+        assert_eq!(with(&hub, |session| session.members.len()), 1);
+        hub.leave(&ben.place, true);
+        assert!(hub.lock().sessions.is_empty() && hub.lock().codes.is_empty());
+    }
+
+    #[test]
+    fn being_first_back_does_not_take_the_session_from_its_host() {
+        let hub = hub();
+        let anna = Guest::opening(&hub, Guest::proven("Anna"), ANNA);
+        let ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        hub.leave(&anna.place, false);
+        hub.leave(&ben.place, false);
+        Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        assert_eq!(hosts(&hub), ["Ben"]);
+        Guest::coming(&hub, &code(&hub), Guest::proven("Anna"), ANNA).unwrap();
+        assert_eq!(hosts(&hub), ["Anna"]);
+    }
+
+    /// A phone that changed networks is back before the server notices the old connection died.
+    #[test]
+    fn a_host_back_before_the_old_connection_ended_still_hosts() {
+        let hub = hub();
+        let old = Guest::opening(&hub, Guest::proven("Anna"), ANNA);
+        Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        Guest::coming(&hub, &code(&hub), Guest::proven("Anna"), CARL).unwrap();
+        hub.leave(&old.place, false);
+        assert_eq!(hosts(&hub), ["Anna (2)"]);
+        assert!(with(&hub, |session| session.absent.is_empty()));
+    }
+
+    #[test]
+    fn a_removed_member_cannot_come_back() {
+        let hub = hub();
+        let mut anna = Guest::hosting(&hub, "Anna", ANNA);
+        let mut ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        let mut carl = Guest::joining(&hub, &code(&hub), "Carl", CARL).unwrap();
+        let dana = Guest::joining(&hub, &code(&hub), "Dana", "203.0.113.4").unwrap();
+        hub.share(&anna.place, playing("a"), 1).unwrap();
+        hub.leave(&dana.place, false);
+        let old = code(&hub);
+        hub.kick(&anna.place, &ben.place.member);
+        let new = code(&hub);
+        assert_ne!(old, new);
+        assert_eq!(ben.last("kicked")["type"], "kicked");
+        for guest in [&mut anna, &mut carl] {
+            let told = guest.last("joined");
+            assert_eq!(told["code"], new);
+            assert_eq!(told["you"], guest.place.member);
+            assert_eq!(told["members"].as_array().unwrap().len(), 2);
+            assert_eq!(told["state"]["track"]["id"], "a");
+        }
+        for (name, from) in [("Ben", BEN), ("Someone", BEN), ("Ben", "203.0.113.9")] {
+            let refused = Guest::joining(&hub, &old, name, from);
+            assert!(matches!(refused, Err(Reason::NotFound)), "{name} {from}");
+        }
+        // whose connection had dropped knows the old code only, and is not shut out by it
+        let mut dana = Guest::joining(&hub, &old, "Dana", "203.0.113.4").unwrap();
+        assert_eq!(dana.last("joined")["code"], new);
+        // the rest of the session carries on, whoever drops now included
+        hub.share(&carl.place, playing("b"), 1).unwrap();
+        assert_eq!(anna.last("state")["state"]["track"]["id"], "b");
+        with(&hub, |session| session.retired[0].since -= LINGER);
+        hub.sweep();
+        assert_eq!(hub.lock().codes.keys().collect::<Vec<_>>(), [&new]);
+    }
+
+    /// Whoever expects to be removed can have joined and dropped under other names before.
+    #[test]
+    fn a_removed_member_cannot_come_back_as_somebody_else() {
+        let hub = hub();
+        let anna = Guest::hosting(&hub, "Anna", ANNA);
+        let mut codes = Vec::new();
+        for (spare, proven) in [("Bo", false), ("Cy", true), ("Di", false), ("Ed", true)] {
+            codes.push(code(&hub));
+            let guest = match proven {
+                true => Guest::proven(spare),
+                false => Guest::named(spare),
+            };
+            let gone = Guest::coming(&hub, &code(&hub), guest, "2001:db8:1:2::1").unwrap();
+            hub.leave(&gone.place, false);
+            let ben = Guest::joining(&hub, &code(&hub), "Ben", "2001:db8:1:1::1").unwrap();
+            hub.kick(&anna.place, &ben.place.member);
+        }
+        for old in &codes {
+            hub.lock().misses.clear();
+            for spare in ["Bo", "Cy", "Di", "Ed", "Ben"] {
+                for guest in [Guest::named(spare), Guest::proven(spare)] {
+                    let back = Guest::coming(&hub, old, guest, "2001:db8:1:2::1");
+                    assert!(matches!(back, Err(Reason::NotFound)), "{spare}");
+                }
+            }
+        }
+        assert_eq!(with(&hub, |session| session.members.len()), 1);
+    }
+
+    /// A phone that changed networks is back before the server notices the old connection died, and
+    /// was never told the code that came meanwhile.
+    #[test]
+    fn a_member_whose_old_connection_still_counts_comes_back_with_the_old_code() {
+        for (ben, from) in [(Guest::named("Ben"), BEN), (Guest::proven("Ben"), ANNA)] {
+            let hub = hub();
+            let anna = Guest::hosting(&hub, "Anna", ANNA);
+            let again = Newcomer {
+                name: ben.name.clone(),
+                token: ben.token.clone(),
+                ..Guest::named("")
+            };
+            Guest::coming(&hub, &code(&hub), ben, BEN).unwrap();
+            let carl = Guest::joining(&hub, &code(&hub), "Carl", CARL).unwrap();
+            let old = code(&hub);
+            hub.kick(&anna.place, &carl.place.member);
+            let mut ben = Guest::coming(&hub, &old, again, from).unwrap();
+            assert_eq!(ben.last("joined")["code"], code(&hub));
+            // it helps nobody else
+            for (name, from) in [("Ben", CARL), ("Carl", CARL), ("Carl", BEN)] {
+                let refused = Guest::joining(&hub, &old, name, from);
+                assert!(matches!(refused, Err(Reason::NotFound)), "{name} {from}");
+            }
+        }
+    }
+
+    #[test]
+    fn removing_many_people_holds_few_codes() {
+        let hub = hub();
+        let anna = Guest::hosting(&hub, "Anna", ANNA);
+        let dana = Guest::joining(&hub, &code(&hub), "Dana", CARL).unwrap();
+        hub.leave(&dana.place, false);
+        let first = code(&hub);
+        for _ in 0..1_000 {
+            let ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+            hub.kick(&anna.place, &ben.place.member);
+        }
+        assert_eq!(hub.lock().codes.len(), RETIRED + 1);
+        assert!(Guest::joining(&hub, &first, "Dana", CARL).is_err());
+        with(&hub, |session| {
+            session.retired.iter_mut().for_each(|r| r.since -= LINGER)
+        });
+        hub.sweep();
+        assert_eq!(hub.lock().codes.len(), 1);
+    }
+
+    #[test]
+    fn a_server_out_of_codes_says_so() {
+        let hub = hub();
+        let anna = Guest::hosting(&hub, "Anna", ANNA);
+        let ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        let old = code(&hub);
+        for code in 0..CODES {
+            let code = format!("{code:06}");
+            hub.lock().codes.entry(code).or_insert(0);
+        }
+        let refused = hub.create(
+            Guest::named("Carl"),
+            "spotify".to_owned(),
+            CARL.parse().unwrap(),
+            outbox(),
+        );
+        assert!(matches!(refused, Err(Reason::Busy)));
+        // a host can still remove somebody
+        hub.kick(&anna.place, &ben.place.member);
+        assert_eq!(with(&hub, |session| session.members.len()), 1);
+        assert_eq!(code(&hub), old);
+    }
+
+    #[test]
+    fn what_sessions_keep_is_bounded_and_common_queues_still_fit() {
+        let state = |id: &str| Playback {
+            at: now(),
+            ..playing(id)
+        };
+        let common = Encoded::new(&state("a")).unwrap().size();
+        let large = "b".repeat(400);
+        let mut hub = Hub::new(16);
+        hub.kept = common * MAX_SESSIONS;
+        let hub = Arc::new(hub);
+        let mut anna = Guest::hosting(&hub, "Anna", ANNA);
+        let mut ben = Guest::hosting(&hub, "Ben", BEN);
+        hub.share(&anna.place, playing(&large), 1).unwrap();
+        hub.lock().kept = hub.kept;
+        assert!(matches!(
+            hub.create(
+                Guest::named("Carl"),
+                "spotify".to_owned(),
+                CARL.parse().unwrap(),
+                outbox(),
+            ),
+            Err(Reason::Busy)
+        ));
+        // those who are there carry on, and take no more than they had or than anybody may
+        hub.share(&anna.place, playing(&large), 2).unwrap();
+        hub.share(&ben.place, playing("a"), 1).unwrap();
+        assert!(hub.share(&ben.place, playing(&large), 2).is_err());
+        let told = ben.last("state");
+        assert_eq!(
+            (&told["seq"], &told["state"]["track"]["id"]),
+            (&json!(2), &json!("a"))
+        );
+        assert_eq!(anna.last("state")["seq"], 2);
+        assert_eq!(hub.lock().kept, hub.kept + common);
+        let kept = hub.lock().kept;
+        hub.leave(&ben.place, true);
+        assert_eq!(hub.lock().kept, kept - common);
+    }
+
+    /// Whoever leaves the most waiting makes room, however many connections it is spread over.
+    #[test]
+    fn whoever_leaves_the_most_waiting_is_hung_up_on_first() {
+        let mut hub = Hub::new(1_000);
+        hub.waiting = 100_000;
+        let hub = Arc::new(hub);
+        let connect = |from: &str, bytes: usize| {
+            let admission = hub.admit(from.parse().unwrap()).ok().unwrap();
+            admission.outbox.deliver("x".repeat(bytes).into());
+            admission
+        };
+        // someone on a slow line has more waiting than any single one of the many
+        let slow = connect(ANNA, 5_000);
+        let same_house = connect("2001:db8:1:1::1", 10);
+        let many: Vec<_> = (0..90)
+            .map(|n| connect(&format!("2001:db8:1:{n:x}::1"), 990 + n))
+            .collect();
+        hub.relieve();
+        assert!(many.iter().all(|one| one.outbox.size() > 0));
+        let last = connect(BEN, 2_000);
+        hub.relieve();
+        for kept in [&slow, &same_house, &last] {
+            assert!(kept.outbox.size() > 0);
+        }
+        let left = many.iter().filter(|one| one.outbox.size() > 0).count();
+        assert!((60..75).contains(&left), "{left}");
+        assert!(hub.total.load(Relaxed) <= 75_000);
+        drop((slow, same_house, many, last));
+        assert_eq!(hub.total.load(Relaxed), 0);
+        assert!(hub.lock().open.is_empty());
+    }
+
+    /// Every app answers a session in which nothing plays with what it plays itself, which must
+    /// not start anybody's music because someone was removed.
+    #[test]
+    fn removing_someone_from_a_silent_session_starts_no_music() {
+        let hub = hub();
+        let mut anna = Guest::hosting(&hub, "Anna", ANNA);
+        let mut ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        let carl = Guest::joining(&hub, &code(&hub), "Carl", CARL).unwrap();
+        hub.share(&anna.place, Playback::default(), 1).unwrap();
+        hub.kick(&anna.place, &carl.place.member);
+        anna.outbox.heard();
+        hub.share(&ben.place, playing("b"), 7).unwrap();
+        assert!(anna.outbox.heard().is_empty());
+        let told = ben.last("state");
+        assert_eq!(
+            (&told["by"], &told["seq"]),
+            (&json!(ben.place.member), &json!(7))
+        );
+        assert_eq!(told["state"]["track"], Value::Null);
+        // what Ben does after that counts again
+        hub.share(&ben.place, playing("b"), 8).unwrap();
+        assert_eq!(anna.last("state")["state"]["track"]["id"], "b");
+    }
+
+    #[test]
+    fn a_state_too_large_to_hand_on_leaves_the_old_one() {
+        let hub = hub();
+        let mut anna = Guest::hosting(&hub, "Anna", ANNA);
+        hub.share(&anna.place, playing("a"), 1).unwrap();
+        let track = json!({ "id": "b", "name": "é".repeat(1024), "artists": "é".repeat(1024),
+            "album": "é".repeat(1024), "album_artist": "é".repeat(1024) });
+        let large = json!({ "upcoming": vec![track; 100], "playing": true, "position": 0 });
+        let large: Playback = serde_json::from_value(large).unwrap();
+        assert!(Encoded::new(&large).unwrap().size() > MAX_STATE);
+        assert!(hub.share(&anna.place, large, 2).is_err());
+        // its app passes over what the others share until it hears its own number
+        let told = anna.last("state");
+        assert_eq!(
+            (&told["seq"], &told["state"]["track"]["id"]),
+            (&json!(2), &json!("a"))
+        );
+        let mut ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        assert_eq!(ben.last("joined")["state"]["track"]["id"], "a");
+    }
+
+    /// Sonora reads no message over 1 MiB, so the fullest session must stay below it.
+    #[test]
+    fn the_fullest_session_still_reaches_a_newcomer() {
+        let hub = hub();
+        let anna = Guest::hosting(&hub, "Anna", ANNA);
+        let name = clean::name(&"𝄞\"".repeat(100));
+        for number in 1..MAX_MEMBERS {
+            let mut guest = Guest::named(&name);
+            guest.image = clean::picture(Some(format!("https://i.scdn.co/{}", "a".repeat(2030))));
+            guest.features = clean::features(vec!["a".repeat(64); 100]);
+            assert!(guest.image.is_some() && guest.features.len() == 32);
+            let from = format!("198.51.100.{number}").parse().unwrap();
+            hub.join(&code(&hub), guest, from, outbox()).unwrap();
+        }
+        let state = Encoded::new(&Playback::default()).unwrap().size();
+        with(&hub, |session| {
+            let outbox = Outbox::default();
+            session.members[0].outbox = outbox.clone();
+            session.state = Some(Encoded::new(&Playback::default()).unwrap());
+            session.welcome(&anna.place.member);
+            let told = outbox.heard()[0].to_string().len();
+            assert!(told - state + MAX_STATE < 1 << 20, "{told}");
+        });
+    }
+
+    #[test]
+    fn two_members_of_one_name_are_told_apart() {
+        let hub = hub();
+        let mut anna = Guest::hosting(&hub, "Anna", ANNA);
+        Guest::joining(&hub, &code(&hub), "anna", BEN).unwrap();
+        Guest::joining(&hub, &code(&hub), "Anna", CARL).unwrap();
+        let members = anna.last("members")["members"].clone();
+        let names: Vec<_> = members
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| &m["name"])
+            .collect();
+        assert_eq!(names, ["Anna", "anna (2)", "Anna (3)"]);
+    }
+
+    /// How many wrong codes can be tried from the addresses `from` lists before each is turned
+    /// away.
+    fn tries(hub: &Arc<Hub>, from: impl Iterator<Item = String>) -> usize {
+        from.take_while(|from| matches!(Guest::joining(hub, "", "A", from), Err(Reason::NotFound)))
+            .count()
+    }
+
+    #[test]
+    fn wrong_codes_count_for_the_address_and_its_site() {
+        let hub = hub();
+        let one = std::iter::repeat("2001:db8:1:1::1".to_owned());
+        assert_eq!(tries(&hub, one), MISSES);
+        // the rest of the same /48 has the allowance of a site between all of it
+        let site = (2..1_000).map(|net| format!("2001:db8:1:{net:x}::1"));
+        assert_eq!(tries(&hub, site), MISSES * SITE - MISSES);
+        let elsewhere = std::iter::repeat("2001:db8:2:1::1".to_owned());
+        assert_eq!(tries(&hub, elsewhere), MISSES);
+        let mapped = std::iter::repeat("::ffff:203.0.113.1".to_owned());
+        assert_eq!(tries(&hub, mapped), MISSES);
+    }
+
+    #[test]
+    fn a_right_code_that_is_refused_counts_as_a_wrong_one() {
+        let hub = hub();
+        let code = session(&hub, "spotify", false);
+        let from = BEN.parse().unwrap();
+        let refused = || hub.join(&code, newcomer("deezer", &["deezer"], true), from, outbox());
+        for _ in 0..MISSES {
+            assert!(matches!(refused(), Err((Reason::Provider, _))));
+        }
+        assert!(matches!(refused(), Err((Reason::RateLimited, _))));
+    }
+
+    #[test]
+    fn many_wrong_codes_from_everywhere_leave_each_address_fewer() {
+        let hub = hub();
+        let code = session(&hub, "spotify", true);
+        let everywhere = (0..=STRAIN).map(|n| format!("10.0.{}.{}", n / 256, n % 256));
+        assert_eq!(tries(&hub, everywhere), STRAIN + 1);
+        let one = std::iter::repeat(BEN.to_owned());
+        assert_eq!(tries(&hub, one), STRAINED_MISSES);
+        // nobody with the right code is held back by it
+        assert!(Guest::joining(&hub, &code, "Carl", CARL).is_ok());
+        hub.lock().missed.since -= MISS_WINDOW;
+        assert_eq!(tries(&hub, std::iter::repeat(ANNA.to_owned())), MISSES);
+    }
+
+    #[test]
+    fn a_site_holds_more_than_an_address_and_not_everything() {
+        let hub = Arc::new(Hub::new(10_000));
+        let admitted = |from: &mut dyn Iterator<Item = String>| {
+            let from = from.map_while(|from| hub.admit(from.parse().unwrap()).ok());
+            from.collect::<Vec<_>>()
+        };
+        let one = admitted(&mut std::iter::repeat("2001:db8:1:1::1".to_owned()));
+        let site = &mut (0..5_000).map(|n| format!("2001:db8:1:{:x}::1", n % 1_000 + 2));
+        let rest = admitted(site);
+        assert_eq!(
+            (one.len(), rest.len()),
+            (CONNECTIONS, CONNECTIONS * (SITE - 1))
+        );
+        drop((one, rest));
+        assert!(hub.lock().connections.is_empty());
+
+        let mut opened = 0;
+        for n in 0..1_000 {
+            let from = format!("2001:db8:1:{n:x}::1").parse().unwrap();
+            let newcomer = newcomer("spotify", &["spotify"], true);
+            let provider = "spotify".to_owned();
+            match hub.create(newcomer, provider, from, outbox()) {
+                Ok(_) => opened += 1,
+                Err(reason) => {
+                    assert!(matches!(reason, Reason::TooMany));
+                    break;
+                }
+            }
+        }
+        assert_eq!(opened, HOSTED * SITE);
     }
 }

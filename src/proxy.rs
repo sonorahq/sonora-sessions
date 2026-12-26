@@ -1,9 +1,11 @@
 //! Which address a request really came from. The server stands behind a reverse proxy, which
 //! tells it the address it was reached from in `X-Forwarded-For`. When that address belongs to
-//! Cloudflare, Cloudflare's own `CF-Connecting-IP` names the client. Anyone else could write that
-//! header themselves, so it is only believed from a trusted proxy.
+//! Cloudflare, Cloudflare's own `CF-Connecting-IP` names the client. Anyone could write either
+//! header themselves, so the first is only believed from a private address, where a reverse proxy
+//! stands, or a trusted proxy, and the second only from a trusted proxy.
 
 use std::net::IpAddr;
+use std::sync::Once;
 
 use anyhow::{Context as _, Result};
 use axum::http::HeaderMap;
@@ -62,17 +64,51 @@ impl Trusted {
     /// was reached from, or `peer` is it when no proxy is in front. Only when that is a trusted
     /// proxy is its `CF-Connecting-IP` taken over it.
     pub fn client(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
-        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-        let reached = header("x-forwarded-for")
-            .and_then(|forwarded| forwarded.rsplit(',').next()?.trim().parse().ok())
-            .unwrap_or(peer)
-            .to_canonical();
+        let header = |name: &str| {
+            let last = headers.get_all(name).iter().next_back();
+            last.and_then(|value| value.to_str().ok())
+        };
+        let peer = peer.to_canonical();
+        let forwarded = header("x-forwarded-for");
+        let reached = match private(peer) || self.contains(peer) {
+            true => forwarded
+                .and_then(|forwarded| forwarded.rsplit(',').next()?.trim().parse().ok())
+                .unwrap_or(peer)
+                .to_canonical(),
+            false => {
+                if forwarded.is_some() {
+                    static TOLD: Once = Once::new();
+                    TOLD.call_once(|| {
+                        tracing::warn!(
+                            "ignoring X-Forwarded-For from a public address. If that is your \
+                             reverse proxy, add its range to TRUSTED_PROXIES"
+                        );
+                    });
+                }
+                peer
+            }
+        };
         if !self.contains(reached) {
             return reached;
         }
         header("cf-connecting-ip")
             .and_then(|ip| ip.trim().parse().ok())
             .unwrap_or(reached)
+    }
+}
+
+/// Whether `ip` is an address of this machine or of a network around it, container networks and
+/// tunnels included, which nobody on the internet can connect from.
+fn private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [first, second, ..] = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || (first == 100 && second & 0xc0 == 64)
+        }
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
     }
 }
 
@@ -107,5 +143,74 @@ fn within(ip: IpAddr, base: IpAddr, bits: u8) -> bool {
             u128::from(ip) & mask == u128::from(base) & mask
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trusting(ranges: &[&str]) -> Trusted {
+        Trusted(
+            ranges
+                .iter()
+                .map(|written| range(written).unwrap())
+                .collect(),
+        )
+    }
+
+    fn client(trusted: &Trusted, peer: &str, headers: &[(&'static str, &str)]) -> String {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append(*name, value.parse().unwrap());
+        }
+        trusted.client(&map, peer.parse().unwrap()).to_string()
+    }
+
+    const FORWARDED: &str = "x-forwarded-for";
+    const CONNECTING: &str = "cf-connecting-ip";
+
+    #[test]
+    fn a_public_peer_cannot_name_another_address() {
+        let trusted = trusting(&CLOUDFLARE);
+        let headers = [(FORWARDED, "9.9.9.9"), (CONNECTING, "9.9.9.9")];
+        assert_eq!(client(&trusted, "203.0.113.7", &headers), "203.0.113.7");
+        assert_eq!(client(&trusted, "2001:db8::7", &headers), "2001:db8::7");
+    }
+
+    #[test]
+    fn a_reverse_proxy_beside_the_server_names_the_client() {
+        let trusted = trusting(&CLOUDFLARE);
+        for peer in [
+            "127.0.0.1",
+            "172.18.0.2",
+            "::ffff:10.0.0.3",
+            "100.64.0.9",
+            "fd00::2",
+        ] {
+            // the proxy adds its own word after whatever the client claimed
+            let joined = [(FORWARDED, "9.9.9.9, 203.0.113.7")];
+            let apart = [(FORWARDED, "9.9.9.9"), (FORWARDED, "203.0.113.7")];
+            assert_eq!(client(&trusted, peer, &joined), "203.0.113.7", "{peer}");
+            assert_eq!(client(&trusted, peer, &apart), "203.0.113.7", "{peer}");
+        }
+        assert_eq!(client(&trusted, "127.0.0.1", &[]), "127.0.0.1");
+    }
+
+    #[test]
+    fn cloudflare_names_the_client_behind_a_reverse_proxy() {
+        let trusted = trusting(&CLOUDFLARE);
+        let through = [(FORWARDED, "104.16.0.1"), (CONNECTING, "203.0.113.7")];
+        assert_eq!(client(&trusted, "172.18.0.2", &through), "203.0.113.7");
+        let around = [(FORWARDED, "203.0.113.8"), (CONNECTING, "9.9.9.9")];
+        assert_eq!(client(&trusted, "172.18.0.2", &around), "203.0.113.8");
+    }
+
+    #[test]
+    fn a_public_proxy_is_believed_once_it_is_listed() {
+        let trusted = trusting(&["198.51.100.0/24"]);
+        let headers = [(FORWARDED, "203.0.113.7")];
+        assert_eq!(client(&trusted, "198.51.100.4", &headers), "203.0.113.7");
+        assert_eq!(client(&trusted, "198.51.101.4", &headers), "198.51.101.4");
     }
 }

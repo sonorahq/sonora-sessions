@@ -1,12 +1,14 @@
 //! The Sonora Session server. Sonora clients open a session here, get a six-digit code to share,
 //! and every member's playback follows whatever anyone in the session plays.
 
+mod clean;
 mod hub;
+mod outbox;
 mod protocol;
 mod proxy;
 mod socket;
 
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,10 +16,15 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use axum::Router;
 use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
+use tower_service::Service as _;
 use tracing_subscriber::EnvFilter;
 
 use crate::hub::{Hub, Turned};
@@ -31,7 +38,7 @@ struct Server {
 
 /// The port the server listens on when `PORT` names none.
 const PORT: u16 = 8080;
-/// The largest frame a client may send. A state with a full queue of tracks stays well under it.
+/// The largest message a client may send. A state with a full queue of tracks stays well under it.
 const MAX_MESSAGE: usize = 512 << 10;
 /// How much a connection reads from its socket at a time. Messages are small, and the default of
 /// 128 KiB held for every open connection was most of the memory the server used.
@@ -44,6 +51,13 @@ const MAX_WRITE_BUFFER: usize = 1 << 20;
 const MAX_CONNECTIONS: usize = 20_000;
 /// Files the process keeps for itself beyond its connections: the listener, logs and the like.
 const SPARE_FILES: u64 = 64;
+/// How long a client may take to send the head of a request, which is also how long a connection
+/// may stay open without one. A session's own connection is past this once it is a WebSocket.
+const HEAD: Duration = Duration::from_secs(15);
+/// The most a connection may send as the head of a request.
+const MAX_HEAD: usize = 16 << 10;
+/// How long to wait before taking connections again when the system has no room for another.
+const CROWDED: Duration = Duration::from_secs(1);
 /// How often sessions nobody came back to are closed.
 const SWEEP: Duration = Duration::from_secs(30);
 
@@ -102,13 +116,51 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("cannot listen on port {port}"))?;
     tracing::info!("listening on port {port}");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown())
-    .await
-    .context("cannot serve")
+    tokio::select! {
+        () = serve(listener, app) => {}
+        () = shutdown() => {}
+    }
+    Ok(())
+}
+
+/// Takes connections and answers each on a task of its own.
+async fn serve(listener: TcpListener, app: Router) {
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(HEAD)
+        .max_buf_size(MAX_HEAD);
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            // the client went away before it was its turn
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                tracing::error!("cannot take a connection: {error}");
+                tokio::time::sleep(CROWDED).await;
+                continue;
+            }
+        };
+        let app = app.clone();
+        let answer = service_fn(move |mut request: Request<Incoming>| {
+            request.extensions_mut().insert(ConnectInfo(peer));
+            app.clone().call(request)
+        });
+        let connection = http
+            .serve_connection(TokioIo::new(stream), answer)
+            .with_upgrades();
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                tracing::debug!("a connection failed: {error}");
+            }
+        });
+    }
 }
 
 async fn upgrade(
@@ -117,6 +169,11 @@ async fn upgrade(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
+    // a page open in somebody's browser would act from their address. Sonora is no browser and
+    // names no origin
+    if headers.contains_key(header::ORIGIN) {
+        return (StatusCode::FORBIDDEN, "not for web pages").into_response();
+    }
     let from = server.trusted.client(&headers, peer.ip());
     let hub = server.hub.clone();
     // one address holding too many sockets is turned away before it gets another
@@ -131,12 +188,14 @@ async fn upgrade(
     };
     upgrade
         .max_message_size(MAX_MESSAGE)
+        // without it one frame could take 16 MiB before the message is found to be too large
+        .max_frame_size(MAX_MESSAGE)
         .read_buffer_size(READ_BUFFER)
         // every reply is flushed on its own, so nothing waits in a buffer to be batched
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_WRITE_BUFFER)
         .on_upgrade(move |socket| async move {
-            socket::serve(socket, hub, from).await;
+            socket::serve(socket, hub, from, admission.outbox.clone()).await;
             drop(admission);
         })
 }
