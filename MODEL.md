@@ -36,8 +36,9 @@ The one `Playback` the server holds, and the only shared truth:
 | `at`       | The **server's** clock when the state arrived; whatever a client sends is overwritten |
 
 Each entry is the sharer's own track object with the slug of the provider it came from beside it
-(`provider`). The server passes it on without reading anything but `id`, and drops tracks whose id
-starts with `local:`, since a file on one person's disk means nothing to anyone else.
+(`provider`). The server drops tracks whose id starts with `local:`, since a file on one person's
+disk means nothing to anyone else. It also takes off a `cover` or an `added_by.avatar` that is not
+an `https://` address, since every member's app loads them. The rest it passes on without reading.
 
 ### A member's own queue
 

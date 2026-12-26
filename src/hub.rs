@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng as _;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use crate::protocol::{CROSS_PROVIDER, Member, Playback, Reason, Reply};
@@ -290,6 +290,11 @@ impl Hub {
             .map(|(index, track)| (track, state.queued.contains(&index)))
             .unzip();
         state.upcoming = upcoming;
+        state
+            .track
+            .iter_mut()
+            .chain(&mut state.upcoming)
+            .for_each(screen);
         state.queued = queued
             .into_iter()
             .enumerate()
@@ -574,6 +579,35 @@ fn local(track: &Value) -> bool {
         .is_some_and(|id| id.starts_with(LOCAL_PREFIX))
 }
 
+/// Takes the pictures off a track that do not lie on the web behind https. Every member's app
+/// loads them unasked, and would open a file or an address on its own network the same way.
+/// An `added_by` that is no object goes whole, since an app reads a list as one too.
+fn screen(track: &mut Value) {
+    let Some(track) = track.as_object_mut() else {
+        return;
+    };
+    drop_unsafe(track, "cover");
+    match track.get_mut("added_by") {
+        Some(Value::Object(person)) => drop_unsafe(person, "avatar"),
+        Some(_) => {
+            track.remove("added_by");
+        }
+        None => {}
+    }
+}
+
+/// Removes the picture `fields` holds under `key` unless it is an https address.
+fn drop_unsafe(fields: &mut Map<String, Value>, key: &str) {
+    if !fields.get(key).and_then(Value::as_str).is_some_and(secure) {
+        fields.remove(key);
+    }
+}
+
+/// Whether a picture's address may be passed on to the other members.
+pub fn secure(address: &str) -> bool {
+    address.starts_with("https://")
+}
+
 /// One open connection, counted against its address until it is dropped.
 pub struct Admission {
     hub: Arc<Hub>,
@@ -611,6 +645,8 @@ fn address(ip: IpAddr) -> IpAddr {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn hub() -> Arc<Hub> {
@@ -808,5 +844,61 @@ mod tests {
         nobody.provider = None;
         let refused = hub.join(&code, nobody, here(), outbox());
         assert!(matches!(refused, Err((Reason::Provider, Some(_)))));
+    }
+
+    /// Every member's app loads what a shared track names, so a file or a plain http address on
+    /// it reaches nobody, whether the song plays or waits.
+    #[test]
+    fn a_shared_track_carries_only_https_pictures() {
+        let hub = hub();
+        let place = hub
+            .create(
+                newcomer("spotify", &["spotify"], true),
+                "spotify".to_owned(),
+                here(),
+                outbox(),
+            )
+            .expect("the session opens");
+        let song = |address: Value| {
+            json!({
+                "id": "a",
+                "name": "Blue Monday",
+                "cover": address,
+                "added_by": { "id": "b", "name": "Someone", "avatar": address },
+            })
+        };
+        let bare = json!({
+            "id": "a",
+            "name": "Blue Monday",
+            "added_by": { "id": "b", "name": "Someone" },
+        });
+        let good = song(json!("https://i.scdn.co/image/a"));
+        for bad in [
+            json!("file:///dev/zero"),
+            json!("file://\\\\evil.example\\share\\a.png"),
+            json!("http://192.168.1.1/a"),
+            json!(["https://i.scdn.co/image/a"]),
+        ] {
+            let state = Playback {
+                track: Some(song(bad.clone())),
+                upcoming: vec![good.clone(), song(bad)],
+                queued: Vec::new(),
+                playing: true,
+                position: 0,
+                at: 0,
+            };
+            hub.share(&place, state, 1);
+            let shared = hub.lock().sessions[&place.code].state.clone().unwrap();
+            assert_eq!(shared.track.as_ref(), Some(&bare));
+            assert_eq!(shared.upcoming, vec![good.clone(), bare.clone()]);
+        }
+    }
+
+    /// An app reads a list as a person too, so one cannot carry a picture past the server.
+    #[test]
+    fn a_person_sent_as_a_list_is_dropped() {
+        let mut track = json!({ "id": "a", "added_by": ["b", "Someone", "file:///dev/zero"] });
+        screen(&mut track);
+        assert_eq!(track, json!({ "id": "a" }));
     }
 }

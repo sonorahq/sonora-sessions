@@ -187,5 +187,5 @@ fn slug(provider: String) -> Option<String> {
 /// A picture address, when it is a short https one. Anything else is dropped, since every member
 /// loads it.
 fn picture(image: Option<String>) -> Option<String> {
-    image.filter(|image| image.starts_with("https://") && image.len() <= IMAGE)
+    image.filter(|image| hub::secure(image) && image.len() <= IMAGE)
 }
