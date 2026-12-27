@@ -2,7 +2,8 @@
 //! tells it the address it was reached from in `X-Forwarded-For`. When that address belongs to
 //! Cloudflare, Cloudflare's own `CF-Connecting-IP` names the client. Anyone could write either
 //! header themselves, so the first is only believed from a private address, where a reverse proxy
-//! stands, or a trusted proxy, and the second only from a trusted proxy.
+//! stands, or a trusted proxy, and the second only from a trusted proxy. In a request a
+//! Cloudflare Worker sends, the second does not name a client, so it is not read there.
 
 use std::net::IpAddr;
 use std::sync::Once;
@@ -62,7 +63,7 @@ impl Trusted {
 
     /// The client's address. The proxy in front of the server says in `X-Forwarded-For` where it
     /// was reached from, or `peer` is it when no proxy is in front. Only when that is a trusted
-    /// proxy is its `CF-Connecting-IP` taken over it.
+    /// proxy is its `CF-Connecting-IP` taken over it, unless a Worker sent the request.
     pub fn client(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
         let header = |name: &str| {
             let last = headers.get_all(name).iter().next_back();
@@ -88,7 +89,7 @@ impl Trusted {
                 peer
             }
         };
-        if !self.contains(reached) {
+        if !self.contains(reached) || headers.contains_key("cf-worker") {
             return reached;
         }
         header("cf-connecting-ip")
@@ -204,6 +205,8 @@ mod tests {
         assert_eq!(client(&trusted, "172.18.0.2", &through), "203.0.113.7");
         let around = [(FORWARDED, "203.0.113.8"), (CONNECTING, "9.9.9.9")];
         assert_eq!(client(&trusted, "172.18.0.2", &around), "203.0.113.8");
+        let worker = [through[0], through[1], ("cf-worker", "example.com")];
+        assert_eq!(client(&trusted, "172.18.0.2", &worker), "104.16.0.1");
     }
 
     #[test]
