@@ -42,10 +42,11 @@ uses it as its health check.
 | ---------------- | ----------: | --------------------: | -------------------------: |
 | Address          |          32 |                     3 |                         20 |
 | IPv6 `/48`       |         256 |                    24 |                        160 |
+| IPv6 `/32`       |        4096 |                   384 |                       2560 |
 
 An address is an IPv4 address or an IPv6 `/64`. While the whole server hears more than 1000 wrong
-codes in ten minutes, an address gets 5 and a `/48` gets 40. A join turned down for any other reason
-counts as a wrong code too.
+codes in ten minutes, an address gets 5, a `/48` gets 40 and a `/32` gets 640. A join turned down
+for any other reason counts as a wrong code too.
 
 A message may take 512 KiB. A connection may send 200 messages at once and 30 a second after that.
 One that sends more is read more slowly and loses nothing. A connection ends when it leaves more

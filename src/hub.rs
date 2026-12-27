@@ -60,6 +60,9 @@ const HOSTED: usize = 3;
 const CONNECTIONS: usize = 32;
 /// How many times the allowance of one address a whole site gets, which many households may share.
 const SITE: usize = 8;
+/// How many times the allowance of one address a whole provider gets. It takes the full allowance
+/// of 16 sites to use it up, so no customer takes the others' part.
+const PROVIDER: usize = 128;
 
 /// A part of the internet that the limits count against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,25 +71,31 @@ enum Network {
     Address(IpAddr),
     /// An IPv6 `/48`, which providers hand out whole and which holds 65 536 of those.
     Site(Ipv6Addr),
+    /// An IPv6 `/32`, the least a provider is given, which holds 65 536 sites. Many customers
+    /// share one.
+    Provider(Ipv6Addr),
 }
 
 impl Network {
     /// Everything a connection from `ip` counts against.
     fn of(ip: IpAddr) -> impl Iterator<Item = Self> {
-        let (address, site) = match ip.to_canonical() {
+        let (address, wider) = match ip.to_canonical() {
             IpAddr::V4(v4) => (IpAddr::V4(v4), None),
             IpAddr::V6(v6) => {
                 let cut =
                     |bits: u32| Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << (128 - bits)));
-                (IpAddr::V6(cut(64)), Some(Self::Site(cut(48))))
+                let wider = [Self::Site(cut(48)), Self::Provider(cut(32))];
+                (IpAddr::V6(cut(64)), Some(wider))
             }
         };
-        std::iter::once(Self::Address(address)).chain(site)
+        std::iter::once(Self::Address(address)).chain(wider.into_iter().flatten())
     }
 
-    /// The widest part of the internet around `ip` that one party may hold all of.
+    /// The widest part of the internet around `ip` that one household or company may hold all of.
+    /// A provider is wider, but strangers share it.
     fn whole(ip: IpAddr) -> Self {
         Self::of(ip)
+            .take_while(|network| !matches!(network, Self::Provider(_)))
             .last()
             .expect("every address is a network of its own")
     }
@@ -96,6 +105,7 @@ impl Network {
         match self {
             Self::Address(_) => each,
             Self::Site(_) => each * SITE,
+            Self::Provider(_) => each * PROVIDER,
         }
     }
 }
@@ -1710,7 +1720,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_codes_count_for_the_address_and_its_site() {
+    fn wrong_codes_count_for_every_network_around_an_address() {
         let hub = hub();
         let one = std::iter::repeat("2001:db8:1:1::1".to_owned());
         assert_eq!(tries(&hub, one), MISSES);
@@ -1721,6 +1731,11 @@ mod tests {
         assert_eq!(tries(&hub, elsewhere), MISSES);
         let mapped = std::iter::repeat("::ffff:203.0.113.1".to_owned());
         assert_eq!(tries(&hub, mapped), MISSES);
+        // so does the /32 the sites are in, and while the server hears many, that is less
+        let sites = (0..60_000).map(|n| format!("2001:db9:{:x}:{:x}::1", n / 8, n % 8));
+        assert_eq!(tries(&hub, sites), STRAIN - (MISSES * (SITE + 2)) + 1);
+        let next = std::iter::once("2001:dba::1".to_owned());
+        assert_eq!(tries(&hub, next), 1);
     }
 
     #[test]
@@ -1780,5 +1795,17 @@ mod tests {
             }
         }
         assert_eq!(opened, HOSTED * SITE);
+    }
+
+    #[test]
+    fn a_provider_holds_more_than_a_site_and_not_everything() {
+        let hub = Arc::new(Hub::new(10_000));
+        let sites = (0..10_000).map(|n| format!("2001:db8:{n:x}::1"));
+        let held: Vec<_> = sites
+            .map_while(|from| hub.admit(from.parse().unwrap()).ok())
+            .collect();
+        assert_eq!(held.len(), CONNECTIONS * PROVIDER);
+        assert!(hub.admit("2001:db9::1".parse().unwrap()).is_ok());
+        assert!(hub.admit(BEN.parse().unwrap()).is_ok());
     }
 }
