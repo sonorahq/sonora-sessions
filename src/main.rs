@@ -7,6 +7,7 @@ mod outbox;
 mod protocol;
 mod proxy;
 mod socket;
+mod stats;
 
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -29,6 +30,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::hub::{Hub, Turned};
 use crate::proxy::Trusted;
+use crate::stats::Stats;
 
 /// What every request handler shares.
 struct Server {
@@ -104,6 +106,7 @@ async fn main() -> Result<()> {
         }
     });
 
+    let stats = Stats::from_env(hub.clone()).context("cannot keep stats")?;
     let app = Router::new()
         .route("/", get(|| async { "sonora-sessions" }))
         .route("/health", get(|| async { "ok" }))
@@ -111,7 +114,8 @@ async fn main() -> Result<()> {
         .with_state(Arc::new(Server {
             hub,
             trusted: Trusted::from_env().context("cannot read TRUSTED_PROXIES")?,
-        }));
+        }))
+        .merge(stats.map(Stats::router).unwrap_or_default());
     let listener = TcpListener::bind(("0.0.0.0", port))
         .await
         .with_context(|| format!("cannot listen on port {port}"))?;

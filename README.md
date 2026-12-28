@@ -17,6 +17,8 @@ Or without Docker: `cargo run --release`.
 | `RUST_LOG`        | `sonora_sessions=info` | Log level                                                |
 | `MAX_CONNECTIONS` | `100000` in the image  | People connected at once, about 9 KiB each while idle   |
 | `TRUSTED_PROXIES` | Cloudflare's ranges   | Comma-separated proxy ranges whose `CF-Connecting-IP` and `X-Forwarded-For` are believed |
+| `STATS_PASSWORD`  | none                   | Password of the `/stats` page. Without one there is no page and nothing is counted |
+| `STATS_FILE`      | `/data/stats.csv` in the image | File the counts are saved to. Mount a volume at `/data` to keep them when the container is replaced |
 
 Put it behind a reverse proxy with TLS and WebSocket upgrades allowed, on the same machine or in
 its private network. The proxy has to send `X-Forwarded-For`, since the limits below count per
@@ -32,6 +34,11 @@ replaces Cloudflare's ranges, so list those as well if you use both.
 | `GET /`       | `sonora-sessions`                               |
 | `GET /health` | `ok` while the server is up                     |
 | `GET /ws`     | The WebSocket Sonora connects to. Requests with an `Origin`, which web pages send, get a 403 |
+| `GET /stats`  | A chart of the people in sessions over the last day, week, month or year. Any user name works with `STATS_PASSWORD` |
+| `GET /stats/data` | The same data as JSON. `range` is `day`, `week`, `month` or `year` |
+
+The server counts people and sessions once a minute and keeps the counts for a year. They contain
+no names, addresses or codes.
 
 `sonora-sessions health` exits with 0 while the local server answers `/health`. The Docker image
 uses it as its health check.
