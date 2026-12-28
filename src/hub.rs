@@ -702,6 +702,17 @@ impl Hub {
         }
     }
 
+    /// How many people are in how many sessions. One everybody left does not count.
+    pub fn load(&self) -> (usize, usize) {
+        let inner = self.lock();
+        let members = inner.sessions.values().map(|session| session.members.len());
+        members
+            .filter(|members| *members > 0)
+            .fold((0, 0), |(people, sessions), members| {
+                (people + members, sessions + 1)
+            })
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
             .lock()

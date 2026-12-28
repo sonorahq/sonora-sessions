@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sonora Sessions</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: light-dark(#f6f6f6, #111111);
+    --surface: light-dark(#ffffff, #191919);
+    --text: light-dark(#191919, #efefef);
+    --muted: light-dark(#666666, #9c9c9c);
+    --grid: light-dark(#e6e6e6, #2c2c2c);
+    --series: light-dark(#257de0, #338ced);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0 auto; max-width: 960px; padding: 32px 20px;
+    background: var(--page); color: var(--text);
+    font: 14px/1.4 system-ui, sans-serif;
+  }
+  h1 { margin: 0 0 20px; font-size: 20px; font-weight: 600; }
+  h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
+  .ranges { display: flex; gap: 4px; margin-bottom: 16px; }
+  .ranges button {
+    height: 32px; padding: 0 12px; border: 0; border-radius: 8px;
+    background: none; color: var(--muted); font: inherit; cursor: pointer;
+  }
+  .ranges button:hover { color: var(--text); }
+  .ranges button[aria-pressed="true"] { background: var(--surface); color: var(--text); font-weight: 600; }
+  .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 12px; }
+  .card { background: var(--surface); border-radius: 12px; padding: 16px; }
+  .tiles span { color: var(--muted); }
+  .tiles strong { display: block; font-size: 28px; font-weight: 600; }
+  .plot { position: relative; transition: opacity .15s; }
+  .plot.loading { opacity: .5; }
+  svg { display: block; width: 100%; height: 300px; touch-action: pan-y; }
+  svg text { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .grid { stroke: var(--grid); }
+  .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .area { fill: var(--series); opacity: .1; }
+  .dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
+  .cross { stroke: var(--muted); }
+  .tip {
+    position: absolute; top: 0; padding: 8px 10px; border-radius: 8px; pointer-events: none;
+    background: var(--page); white-space: nowrap; color: var(--muted);
+  }
+  .tip strong { color: var(--text); }
+  .note { fill: var(--muted); }
+  #error { color: var(--muted); }
+  details { margin-top: 12px; }
+  summary { cursor: pointer; color: var(--muted); }
+  .rows { max-height: 320px; overflow: auto; margin-top: 12px; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 0; text-align: right; border-bottom: 1px solid var(--grid); font-weight: 400; }
+  th { color: var(--muted); }
+  th:first-child, td:first-child { text-align: left; }
+</style>
+<h1>Sonora Sessions</h1>
+<div class="ranges" role="group" aria-label="Range">
+  <button data-range="day">24 hours</button>
+  <button data-range="week">7 days</button>
+  <button data-range="month">30 days</button>
+  <button data-range="year">Year</button>
+</div>
+<div class="tiles">
+  <div class="card"><span>People now</span><strong id="people">–</strong></div>
+  <div class="card"><span>Sessions now</span><strong id="sessions">–</strong></div>
+  <div class="card"><span id="peak-label">Peak people</span><strong id="peak">–</strong></div>
+</div>
+<div class="card">
+  <h2>People in sessions</h2>
+  <div class="plot" id="plot">
+    <svg id="chart" role="img" aria-label="People in sessions over time" tabindex="0"></svg>
+    <div class="tip" id="tip" hidden></div>
+  </div>
+  <div id="error" role="status"></div>
+  <details>
+    <summary>Show as table</summary>
+    <div class="rows"><table>
+      <thead><tr><th>Time</th><th>People</th><th>Sessions</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+  </details>
+</div>
+<script>
+  const NS = "http://www.w3.org/2000/svg";
+  const HEIGHT = 300, TOP = 16, BOTTOM = 28, LEFT = 40, RIGHT = 12;
+  const $ = id => document.getElementById(id);
+  const svg = $("chart"), tip = $("tip");
+  let range = "day", answer = null, chosen = null, asked = 0;
+
+  const count = n => n.toLocaleString();
+  const time = at => new Date(at * 1000).toLocaleString([], range === "year"
+    ? { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }
+    : { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const tick = at => new Date(at * 1000).toLocaleString([], range === "day"
+    ? { hour: "2-digit", minute: "2-digit" }
+    : { day: "numeric", month: "short", ...(range === "year" && { timeZone: "UTC" }) });
+
+  function draw(name, attributes, text) {
+    const node = document.createElementNS(NS, name);
+    for (const key in attributes) node.setAttribute(key, attributes[key]);
+    if (text !== undefined) node.textContent = text;
+    svg.append(node);
+    return node;
+  }
+
+  /** The gap between gridlines: a whole 1, 2 or 5 times a power of ten, about four to the top. */
+  function gap(top) {
+    const power = 10 ** Math.floor(Math.log10(Math.max(top / 4, 1)));
+    return [1, 2, 5, 10].map(n => n * power).find(n => n * 4 >= top);
+  }
+
+  function render() {
+    svg.replaceChildren();
+    if (!answer) return;
+    const { points, from, step, now } = answer;
+    const width = svg.clientWidth;
+    svg.setAttribute("viewBox", `0 0 ${width} ${HEIGHT}`);
+    const base = HEIGHT - BOTTOM;
+    const peak = Math.max(0, ...points.map(p => p.people));
+    const every = gap(Math.max(peak, 4));
+    const top = Math.ceil(Math.max(peak, 4) / every) * every;
+    const x = at => LEFT + Math.max(0, (at - from) / (now.at - from)) * (width - LEFT - RIGHT);
+    const y = people => base - people / top * (base - TOP);
+
+    for (let value = 0; value <= top; value += every) {
+      draw("line", { class: "grid", x1: LEFT, x2: width - RIGHT, y1: y(value), y2: y(value) });
+      draw("text", { x: LEFT - 8, y: y(value) + 4, "text-anchor": "end" }, count(value));
+    }
+    const ticks = Math.max(2, Math.min(6, Math.floor(width / 110)));
+    for (let i = 0; i <= ticks; i++) {
+      const at = from + (now.at - from) * i / ticks;
+      const anchor = i === 0 ? "start" : i === ticks ? "end" : "middle";
+      draw("text", { x: x(at), y: HEIGHT - 6, "text-anchor": anchor }, tick(at));
+    }
+
+    // the server was down where a step is missing, so the line breaks there
+    const runs = [];
+    points.forEach((p, i) => {
+      if (i === 0 || p.at - points[i - 1].at > step * 1.5) runs.push([]);
+      runs.at(-1).push(p);
+    });
+    for (const run of runs) {
+      const line = run.map(p => `${x(p.at)},${y(p.people)}`).join("L");
+      const [first, last] = [run[0], run.at(-1)];
+      draw("path", { class: "area", d: `M${x(first.at)},${base}L${line}L${x(last.at)},${base}Z` });
+      // a run of one point has no length, and its round caps draw it as a dot
+      draw("path", { class: "line", d: `M${line}${run.length === 1 ? "h0" : ""}` });
+    }
+
+    const p = points[chosen];
+    tip.hidden = !p;
+    if (!p) return;
+    draw("line", { class: "cross", x1: x(p.at), x2: x(p.at), y1: TOP, y2: base });
+    draw("circle", { class: "dot", cx: x(p.at), cy: y(p.people), r: 5 });
+    const people = document.createElement("strong");
+    people.textContent = `${count(p.people)} ${p.people === 1 ? "person" : "people"}`;
+    const rest = document.createElement("div");
+    rest.textContent = `${count(p.sessions)} ${p.sessions === 1 ? "session" : "sessions"}, ${time(p.at)}`;
+    tip.replaceChildren(people, rest);
+    const beside = x(p.at) + 12;
+    tip.style.left = `${beside + tip.offsetWidth > width ? x(p.at) - 12 - tip.offsetWidth : beside}px`;
+  }
+
+  function fill() {
+    const { points, now } = answer;
+    $("people").textContent = count(now.people);
+    $("sessions").textContent = count(now.sessions);
+    $("peak").textContent = count(Math.max(now.people, ...points.map(p => p.people)));
+    $("peak-label").textContent = `Peak people, ${{
+      day: "24 hours", week: "7 days", month: "30 days", year: "year",
+    }[range]}`;
+    $("rows").replaceChildren(...points.toReversed().map(p => {
+      const row = document.createElement("tr");
+      for (const text of [time(p.at), count(p.people), count(p.sessions)]) {
+        row.append(Object.assign(document.createElement("td"), { textContent: text }));
+      }
+      return row;
+    }));
+  }
+
+  async function load() {
+    const mine = ++asked;
+    try {
+      const response = await fetch(`/stats/data?range=${range}`);
+      if (!response.ok) throw new Error(response.status);
+      const fresh = await response.json();
+      if (mine !== asked) return;
+      // the pointer stays on the moment it was on while the points move under it
+      const at = answer?.points[chosen]?.at;
+      answer = fresh;
+      const kept = answer.points.findIndex(p => p.at === at);
+      chosen = kept < 0 ? null : kept;
+      $("error").textContent = "";
+      fill();
+      render();
+    } catch {
+      if (mine === asked) $("error").textContent = "Could not load the data. Retrying in a minute.";
+    } finally {
+      if (mine === asked) $("plot").classList.remove("loading");
+    }
+  }
+
+  function pick(next) {
+    range = next;
+    chosen = null;
+    for (const button of document.querySelectorAll("[data-range]")) {
+      button.setAttribute("aria-pressed", button.dataset.range === range);
+    }
+    $("plot").classList.add("loading");
+    load();
+  }
+
+  function choose(index) {
+    if (index === chosen) return;
+    chosen = index;
+    render();
+  }
+
+  for (const button of document.querySelectorAll("[data-range]")) {
+    button.onclick = () => pick(button.dataset.range);
+  }
+  svg.onpointermove = event => {
+    if (!answer?.points.length) return;
+    const { points, from, now } = answer;
+    const box = svg.getBoundingClientRect();
+    const at = from + (event.clientX - box.left - LEFT) / (box.width - LEFT - RIGHT) * (now.at - from);
+    let best = 0;
+    points.forEach((p, i) => { if (Math.abs(p.at - at) < Math.abs(points[best].at - at)) best = i; });
+    choose(best);
+  };
+  svg.onpointerleave = () => choose(null);
+  svg.onblur = () => choose(null);
+  svg.onkeydown = event => {
+    const move = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    if (!move || !answer?.points.length) return;
+    event.preventDefault();
+    const last = answer.points.length - 1;
+    choose(Math.min(last, Math.max(0, (chosen ?? last + (move < 0 ? 1 : 0)) + move)));
+  };
+  new ResizeObserver(render).observe(svg);
+  setInterval(load, 60_000);
+  pick("day");
+</script>
+</html>
