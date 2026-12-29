@@ -15,10 +15,15 @@ pub fn save(hub: &Hub, file: &Path) -> Result<usize> {
     let saved = hub.save();
     let fresh = file.with_extension("new");
     let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let write = || -> Result<()> {
+        // a file that is already there would keep its own permissions
+        match fs::remove_file(&fresh) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
         let mut out = BufWriter::new(options.open(&fresh)?);
         serde_json::to_writer(&mut out, &saved)?;
         out.flush()?;

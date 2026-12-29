@@ -104,13 +104,6 @@ async fn main() -> Result<()> {
     let file = std::env::var_os("SESSIONS_FILE")
         .filter(|file| !file.is_empty())
         .map(PathBuf::from);
-    if let Some(file) = &file {
-        match saved::restore(&hub, file) {
-            Ok(0) => {}
-            Ok(sessions) => tracing::info!("took up {sessions} sessions from before the restart"),
-            Err(error) => tracing::warn!("starting without the earlier sessions: {error:#}"),
-        }
-    }
     let sweeper = hub.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(SWEEP);
@@ -133,6 +126,14 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .await
         .with_context(|| format!("cannot listen on port {port}"))?;
+    // reading the file deletes it, so nothing after this may keep the server from starting
+    if let Some(file) = &file {
+        match saved::restore(&hub, file) {
+            Ok(0) => {}
+            Ok(sessions) => tracing::info!("took up {sessions} sessions from before the restart"),
+            Err(error) => tracing::warn!("starting without the earlier sessions: {error:#}"),
+        }
+    }
     tracing::info!("listening on port {port}");
     tokio::select! {
         () = serve(listener, app, hub.clone()) => {}

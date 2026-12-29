@@ -751,7 +751,8 @@ impl Hub {
     /// as long to come back as after any other dropped connection. Sessions saved longer ago than
     /// that are left out.
     pub fn restore(&self, saved: Saved) -> usize {
-        if u128::from(now().saturating_sub(saved.at)) >= LINGER.as_millis() {
+        let down = Duration::from_millis(now().saturating_sub(saved.at));
+        if down >= LINGER {
             return 0;
         }
         let mut inner = self.lock();
@@ -759,7 +760,7 @@ impl Hub {
         let restored = saved.sessions.len();
         for saved in saved.sessions {
             let number = saved.number;
-            let session = Session::restore(saved);
+            let session = Session::restore(saved, down);
             inner.kept += session.state.as_ref().map_or(0, Encoded::size);
             inner.codes.insert(session.code.clone(), number);
             for retired in &session.retired {
@@ -1053,7 +1054,9 @@ impl Session {
         }
     }
 
-    fn restore(saved: SavedSession) -> Self {
+    /// The session as it was `down` ago. Only the time somebody has been alone goes on while the
+    /// server is down, since nobody could come back meanwhile.
+    fn restore(saved: SavedSession, down: Duration) -> Self {
         Self {
             code: saved.code,
             retired: saved
@@ -1080,14 +1083,26 @@ impl Session {
             state: saved.state,
             sounding: saved.sounding,
             emptied: Some(ago(saved.emptied)),
-            alone: Some(ago(saved.alone.unwrap_or_default())),
+            alone: Some(ago(saved
+                .alone
+                .map_or(Duration::ZERO, |alone| alone + down))),
             origin: saved.origin,
         }
     }
 
-    /// Notes since when nobody has company in the session, after somebody came or went.
+    /// Notes since when nobody has company in the session, after somebody came or went. Somebody back
+    /// before their old connection ended is no company to themselves. Only a token shows that, since
+    /// two people in one house may give the same name.
     fn note_alone(&mut self) {
-        match self.members.len() {
+        let again = |at: usize| {
+            let token = &self.members[at].who.token;
+            token.is_some()
+                && self.members[..at]
+                    .iter()
+                    .any(|seat| seat.who.token == *token)
+        };
+        let people = (0..self.members.len()).filter(|at| !again(*at)).count();
+        match people {
             0 | 1 => _ = self.alone.get_or_insert_with(Instant::now),
             _ => self.alone = None,
         }
@@ -2206,6 +2221,37 @@ mod tests {
         assert!(hub.lock().sessions.is_empty() && hub.lock().codes.is_empty());
         // its connection still thinks it is in the session
         hub.leave(&anna.place, false);
+    }
+
+    #[test]
+    fn only_a_token_shows_that_two_connections_are_one_person() {
+        for (guest, company) in [
+            (Guest::proven as fn(&str) -> _, false),
+            (Guest::named, true),
+        ] {
+            let hub = hub();
+            let old = Guest::opening(&hub, guest("Anna"), ANNA);
+            with(&hub, |session| session.alone = Some(ago(ALONE)));
+            Guest::coming(&hub, &code(&hub), guest("Anna"), ANNA).unwrap();
+            hub.leave(&old.place, false);
+            hub.sweep();
+            assert_eq!(hub.lock().sessions.is_empty(), !company);
+        }
+    }
+
+    #[test]
+    fn somebody_alone_stays_alone_while_the_server_is_down() {
+        let old = hub();
+        Guest::hosting(&old, "Anna", ANNA);
+        let down = LINGER / 2;
+        with(&old, |session| session.alone = Some(ago(ALONE - down)));
+        let mut saved = old.save();
+        saved.at -= down.as_millis() as u64;
+        let next = hub();
+        assert_eq!(next.restore(saved), 1);
+        Guest::joining(&next, &code(&next), "Anna", ANNA).unwrap();
+        next.sweep();
+        assert!(next.lock().sessions.is_empty());
     }
 
     #[test]
