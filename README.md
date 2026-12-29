@@ -56,6 +56,7 @@ codes in ten minutes, an address gets 5, a `/48` gets 40 and a `/32` gets 640. A
 for any other reason counts as a wrong code too.
 
 A message may take 512 KiB. A connection may send 200 messages at once and 30 a second after that.
+Starting or joining a session, removing somebody and switching the provider count as eleven each.
 One that sends more is read more slowly and loses nothing. A connection ends when it leaves more
 than 2 MiB of replies waiting, takes more than 30 seconds for one, or sends nothing for a minute.
 

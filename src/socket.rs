@@ -26,9 +26,11 @@ const RATE: f64 = 30.;
 /// A message counts once more for every so many bytes, about as much as a state with a full queue
 /// takes.
 const WEIGHT: f64 = (128 << 10) as f64;
-/// How many messages opening or joining a session counts for, since it takes the server longer
-/// and no client does it often.
-const ENTRY: f64 = 10.;
+/// How many messages more a request counts for that tells everyone in a session who is in it, or all
+/// of the session anew. It takes the server longer, and no client does it often.
+const ANNOUNCED: f64 = 10.;
+// a host may remove everybody at once without waiting
+const _: () = assert!((1. + ANNOUNCED) * 16. <= BURST);
 
 /// Serves one client until it hangs up, goes quiet or falls too far behind, then takes it out of
 /// its session.
@@ -90,9 +92,7 @@ async fn listen(
                 continue;
             }
         };
-        if matches!(request, Request::Create { .. } | Request::Join { .. }) {
-            allowance.spend(ENTRY).await;
-        }
+        allowance.spend(extra(&request)).await;
         match request {
             Request::Create {
                 version,
@@ -212,6 +212,17 @@ impl Allowance {
     }
 }
 
+/// What `request` counts for on top of being a message.
+fn extra(request: &Request) -> f64 {
+    match request {
+        Request::Create { .. }
+        | Request::Join { .. }
+        | Request::Provider { .. }
+        | Request::Kick { .. } => ANNOUNCED,
+        Request::State { .. } | Request::Leave | Request::Ping { .. } => 0.,
+    }
+}
+
 fn refuse(outbox: &Outbox, reason: Reason, provider: Option<String>) {
     outbox.send(&Reply::Error { reason, provider });
 }
@@ -224,7 +235,7 @@ mod tests {
     async fn sending(gap: Duration, time: Duration) -> Duration {
         let mut allowance = Allowance::default();
         // the pings an app opens with
-        allowance.spend(ENTRY + 11.).await;
+        allowance.spend(ANNOUNCED + 11.).await;
         let start = Instant::now();
         let mut due = start;
         while due - start < time {
@@ -252,5 +263,16 @@ mod tests {
         }
         let took = start.elapsed().as_secs_f64();
         assert!((49.0..51.0).contains(&took), "{took}");
+    }
+
+    /// A few bytes of these make the server write out the whole member list to everybody.
+    #[test]
+    fn requests_told_to_everybody_cost_more() {
+        for request in [
+            r#"{ "type": "provider", "provider": "deezer" }"#,
+            r#"{ "type": "kick", "member": "m1" }"#,
+        ] {
+            assert_eq!(extra(&serde_json::from_str(request).unwrap()), ANNOUNCED);
+        }
     }
 }
