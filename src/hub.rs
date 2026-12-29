@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng as _;
+use serde::{Deserialize, Serialize};
 
 use crate::clean;
 use crate::inbox::Inbox;
@@ -45,6 +46,8 @@ const LINGER: Duration = Duration::from_secs(120);
 /// How long a host whose connection dropped can come back as the host. Sonora tries again five
 /// times within it.
 const GRACE: Duration = Duration::from_secs(60);
+/// How long one person may be alone in a session before it ends.
+const ALONE: Duration = Duration::from_secs(15 * 60);
 /// How long after a member is told a session anew the state it answers with is not taken.
 const SETTLE: Duration = Duration::from_secs(5);
 /// How many codes one address may get wrong within `MISS_WINDOW` before it is turned away.
@@ -66,7 +69,7 @@ const SITE: usize = 8;
 const PROVIDER: usize = 128;
 
 /// A part of the internet that the limits count against.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Network {
     /// An IPv4 address, or the IPv6 `/64` one household or one attacker holds all of.
     Address(IpAddr),
@@ -170,6 +173,9 @@ struct Session {
     sounding: bool,
     /// When the last member left, while nobody is in the session.
     emptied: Option<Instant>,
+    /// Since when no more than one person has been in the session. Somebody alone whose connection
+    /// drops and comes back has been alone all along.
+    alone: Option<Instant>,
     /// The address that started the session, which counts against its `HOSTED`.
     origin: IpAddr,
 }
@@ -200,6 +206,7 @@ struct Seat {
 }
 
 /// Who a member is to a server that knows no accounts.
+#[derive(Clone, Serialize, Deserialize)]
 struct Person {
     name: String,
     from: IpAddr,
@@ -243,6 +250,55 @@ impl Seat {
     fn can(&self, feature: &str) -> bool {
         self.features.iter().any(|listed| listed == feature)
     }
+}
+
+/// Every session as it is kept while the server restarts. No connection survives that, so each member
+/// is kept as one whose connection dropped at that moment.
+#[derive(Serialize, Deserialize)]
+pub struct Saved {
+    /// The server's clock when they were saved, in milliseconds.
+    at: u64,
+    next: u64,
+    sessions: Vec<SavedSession>,
+}
+
+impl Saved {
+    /// How many sessions there are.
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+}
+
+/// A [`Session`], with how long ago everything was, since an [`Instant`] means nothing to another
+/// process.
+#[derive(Serialize, Deserialize)]
+struct SavedSession {
+    number: u64,
+    code: String,
+    retired: Vec<SavedRetired>,
+    provider: String,
+    needs: Vec<String>,
+    absent: Vec<SavedAbsent>,
+    state: Option<Encoded>,
+    sounding: bool,
+    emptied: Duration,
+    /// `None` when several people were in the session.
+    alone: Option<Duration>,
+    origin: IpAddr,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedRetired {
+    code: String,
+    since: Duration,
+    removed: Vec<Network>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedAbsent {
+    who: Person,
+    hosted: bool,
+    since: Duration,
 }
 
 /// The session and member a connection stands for, which it hands back on every later request.
@@ -351,6 +407,7 @@ impl Hub {
             state: None,
             sounding: false,
             emptied: None,
+            alone: Some(Instant::now()),
             origin: from,
         };
         session.welcome(&member);
@@ -463,6 +520,7 @@ impl Hub {
         };
         let hosted = session.hosts(&place.member);
         let seat = session.members.remove(at);
+        session.note_alone();
         if hosted && deliberate {
             for seat in &session.members {
                 seat.outbox.send(&Reply::Ended);
@@ -550,6 +608,7 @@ impl Hub {
             return;
         };
         let seat = session.members.remove(at);
+        session.note_alone();
         seat.outbox.send(&Reply::Kicked);
         let code = inner.new_code(place.session);
         let Inner {
@@ -674,9 +733,64 @@ impl Hub {
         tracing::warn!("too much waits to be sent or read, hung up on {closed} clients");
     }
 
-    /// Forgets sessions nobody came back to, codes out of use and misses old enough not to count.
+    /// Every session as the next run of the server needs it to let the members back in.
+    pub fn save(&self) -> Saved {
+        let inner = self.lock();
+        Saved {
+            at: now(),
+            next: inner.next,
+            sessions: inner
+                .sessions
+                .iter()
+                .map(|(number, session)| session.save(*number))
+                .collect(),
+        }
+    }
+
+    /// Takes the sessions of the last run up again and returns how many there are. Their members have
+    /// as long to come back as after any other dropped connection. Sessions saved longer ago than
+    /// that are left out.
+    pub fn restore(&self, saved: Saved) -> usize {
+        let down = Duration::from_millis(now().saturating_sub(saved.at));
+        if down >= LINGER {
+            return 0;
+        }
+        let mut inner = self.lock();
+        inner.next = inner.next.max(saved.next);
+        let restored = saved.sessions.len();
+        for saved in saved.sessions {
+            let number = saved.number;
+            let session = Session::restore(saved, down);
+            inner.kept += session.state.as_ref().map_or(0, Encoded::size);
+            inner.codes.insert(session.code.clone(), number);
+            for retired in &session.retired {
+                inner.codes.insert(retired.code.clone(), number);
+            }
+            inner.sessions.insert(number, session);
+        }
+        restored
+    }
+
+    /// Ends sessions one person has been alone in for [`ALONE`], and forgets sessions nobody came
+    /// back to, codes out of use and misses old enough not to count.
     pub fn sweep(&self) {
         let mut inner = self.lock();
+        let lonely: Vec<u64> = inner
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                !session.members.is_empty()
+                    && session.alone.is_some_and(|alone| alone.elapsed() >= ALONE)
+            })
+            .map(|(number, _)| *number)
+            .collect();
+        for number in &lonely {
+            for seat in &inner.sessions[number].members {
+                seat.outbox.send(&Reply::Ended);
+            }
+            inner.close(*number);
+            tracing::info!("session {number} ended, one person was alone in it");
+        }
         let gone: Vec<u64> = inner
             .sessions
             .iter()
@@ -874,6 +988,7 @@ impl Inner {
             outbox,
         });
         session.emptied = None;
+        session.note_alone();
         session.welcome(&member);
         session.announce_members(Some(&member));
         tracing::info!(members = session.members.len(), "session {number} joined");
@@ -885,6 +1000,114 @@ impl Inner {
 }
 
 impl Session {
+    /// The session with every member gone the way [`Hub::leave`] would leave it.
+    fn save(&self, number: u64) -> SavedSession {
+        let here = |who: &Person| self.members.iter().any(|seat| seat.who.is(who));
+        let mut absent: Vec<SavedAbsent> = self
+            .absent
+            .iter()
+            .filter(|absent| !here(&absent.who))
+            .map(|absent| SavedAbsent {
+                who: absent.who.clone(),
+                hosted: absent.hosted,
+                since: absent.since.elapsed(),
+            })
+            .collect();
+        let gone = absent.len();
+        for seat in &self.members {
+            let hosted = self.hosts(&seat.id) && seat.who.token.is_some();
+            // somebody back on a new connection may still count on the old one as well
+            match absent[gone..]
+                .iter_mut()
+                .find(|known| known.who.is(&seat.who))
+            {
+                Some(known) => known.hosted |= hosted,
+                None => absent.push(SavedAbsent {
+                    who: seat.who.clone(),
+                    hosted,
+                    since: Duration::ZERO,
+                }),
+            }
+        }
+        SavedSession {
+            number,
+            code: self.code.clone(),
+            retired: self
+                .retired
+                .iter()
+                .map(|retired| SavedRetired {
+                    code: retired.code.clone(),
+                    since: retired.since.elapsed(),
+                    removed: retired.removed.clone(),
+                })
+                .collect(),
+            provider: self.provider.clone(),
+            needs: self.needs.clone(),
+            absent,
+            state: self.state.clone(),
+            sounding: self.sounding,
+            emptied: self
+                .emptied
+                .map_or(Duration::ZERO, |emptied| emptied.elapsed()),
+            alone: self.alone.map(|alone| alone.elapsed()),
+            origin: self.origin,
+        }
+    }
+
+    /// The session as it was `down` ago. Only the time somebody has been alone goes on while the
+    /// server is down, since nobody could come back meanwhile.
+    fn restore(saved: SavedSession, down: Duration) -> Self {
+        Self {
+            code: saved.code,
+            retired: saved
+                .retired
+                .into_iter()
+                .map(|retired| Retired {
+                    code: retired.code,
+                    since: ago(retired.since),
+                    removed: retired.removed,
+                })
+                .collect(),
+            provider: saved.provider,
+            needs: saved.needs,
+            members: Vec::new(),
+            absent: saved
+                .absent
+                .into_iter()
+                .map(|absent| Absent {
+                    who: absent.who,
+                    hosted: absent.hosted,
+                    since: ago(absent.since),
+                })
+                .collect(),
+            state: saved.state,
+            sounding: saved.sounding,
+            emptied: Some(ago(saved.emptied)),
+            alone: Some(ago(saved
+                .alone
+                .map_or(Duration::ZERO, |alone| alone + down))),
+            origin: saved.origin,
+        }
+    }
+
+    /// Notes since when nobody has company in the session, after somebody came or went. Somebody back
+    /// before their old connection ended is no company to themselves. Only a token shows that, since
+    /// two people in one house may give the same name.
+    fn note_alone(&mut self) {
+        let again = |at: usize| {
+            let token = &self.members[at].who.token;
+            token.is_some()
+                && self.members[..at]
+                    .iter()
+                    .any(|seat| seat.who.token == *token)
+        };
+        let people = (0..self.members.len()).filter(|at| !again(*at)).count();
+        match people {
+            0 | 1 => _ = self.alone.get_or_insert_with(Instant::now),
+            _ => self.alone = None,
+        }
+    }
+
     /// Whether the session asks `feature` of every member.
     fn asks(&self, feature: &str) -> bool {
         self.needs.iter().any(|asked| asked == feature)
@@ -1024,6 +1247,12 @@ impl Outbox {
             self.deliver(text);
         }
     }
+}
+
+/// The moment `age` ago, or now when the machine started later than that.
+fn ago(age: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_sub(age).unwrap_or(now)
 }
 
 /// The server's clock in milliseconds since the Unix epoch.
@@ -1885,5 +2114,159 @@ mod tests {
         assert_eq!(held.len(), CONNECTIONS * PROVIDER);
         assert!(hub.admit("2001:db9::1".parse().unwrap()).is_ok());
         assert!(hub.admit(BEN.parse().unwrap()).is_ok());
+    }
+
+    /// The hub the next run of the server has, after the sessions went through the file.
+    fn restarted(hub: &Arc<Hub>) -> Arc<Hub> {
+        let saved = serde_json::to_vec(&hub.save()).unwrap();
+        let next = self::hub();
+        next.restore(serde_json::from_slice(&saved).unwrap());
+        next
+    }
+
+    #[test]
+    fn a_session_outlives_a_restart() {
+        let hub = hub();
+        let anna = Guest::opening(&hub, Guest::proven("Anna"), ANNA);
+        Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        hub.share(&anna.place, playing("a"), 1).unwrap();
+        let (old, kept) = (code(&hub), hub.lock().kept);
+
+        let hub = restarted(&hub);
+        assert_eq!(hub.load(), (0, 0));
+        assert_eq!(hub.lock().kept, kept);
+        let mut ben = Guest::joining(&hub, &old, "Ben", BEN).unwrap();
+        assert_eq!(ben.last("joined")["state"]["track"]["id"], "a");
+        let mut anna = Guest::coming(&hub, &old, Guest::proven("Anna"), CARL).unwrap();
+        assert_eq!(hosts(&hub), ["Anna"]);
+        assert_eq!(anna.last("joined")["members"].as_array().unwrap().len(), 2);
+        assert!(with(&hub, |session| session.absent.is_empty()));
+        hub.leave(&anna.place, true);
+        assert!(hub.lock().codes.is_empty() && hub.lock().kept == 0);
+    }
+
+    #[test]
+    fn a_session_nobody_comes_back_to_after_a_restart_is_forgotten() {
+        let hub = hub();
+        Guest::hosting(&hub, "Anna", ANNA);
+        let hub = restarted(&hub);
+        hub.sweep();
+        assert_eq!(hub.lock().sessions.len(), 1);
+        with(&hub, |session| session.emptied = Some(ago(LINGER)));
+        hub.sweep();
+        assert!(hub.lock().sessions.is_empty() && hub.lock().codes.is_empty());
+    }
+
+    #[test]
+    fn sessions_saved_long_ago_stay_gone() {
+        let old = hub();
+        Guest::hosting(&old, "Anna", ANNA);
+        let mut saved = old.save();
+        saved.at -= LINGER.as_millis() as u64;
+        let next = hub();
+        assert_eq!(next.restore(saved), 0);
+        assert!(next.lock().sessions.is_empty());
+    }
+
+    #[test]
+    fn a_removed_member_stays_out_after_a_restart() {
+        let hub = hub();
+        let anna = Guest::opening(&hub, Guest::proven("Anna"), ANNA);
+        let ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        let dana = Guest::joining(&hub, &code(&hub), "Dana", CARL).unwrap();
+        hub.leave(&dana.place, false);
+        let old = code(&hub);
+        hub.kick(&anna.place, &ben.place.member);
+        let hub = restarted(&hub);
+        assert!(Guest::joining(&hub, &old, "Ben", BEN).is_err());
+        assert!(Guest::joining(&hub, &old, "Dana", CARL).is_ok());
+    }
+
+    /// Whoever stood in for a host who stayed away keeps the seat, and a host counted twice is one.
+    #[test]
+    fn the_right_member_hosts_after_a_restart() {
+        let hub = hub();
+        let anna = Guest::opening(&hub, Guest::proven("Anna"), ANNA);
+        Guest::coming(&hub, &code(&hub), Guest::proven("Ben"), BEN).unwrap();
+        hub.leave(&anna.place, false);
+        with(&hub, |session| session.absent[0].since -= GRACE);
+        Guest::coming(&hub, &code(&hub), Guest::proven("Anna"), ANNA).unwrap();
+        Guest::coming(&hub, &code(&hub), Guest::proven("Ben"), CARL).unwrap();
+
+        let hub = restarted(&hub);
+        Guest::coming(&hub, &code(&hub), Guest::proven("Anna"), ANNA).unwrap();
+        Guest::coming(&hub, &code(&hub), Guest::proven("Ben"), BEN).unwrap();
+        assert_eq!(hosts(&hub), ["Ben"]);
+        assert!(with(&hub, |session| session.absent.is_empty()));
+    }
+
+    #[test]
+    fn a_session_with_one_person_ends_after_a_while() {
+        let hub = hub();
+        let mut anna = Guest::hosting(&hub, "Anna", ANNA);
+        let ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        assert!(with(&hub, |session| session.alone.is_none()));
+        hub.leave(&ben.place, true);
+        hub.sweep();
+        assert_eq!(hub.lock().sessions.len(), 1);
+        with(&hub, |session| session.alone = Some(ago(ALONE)));
+        // company in time keeps it
+        let ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        hub.sweep();
+        assert_eq!(hub.lock().sessions.len(), 1);
+        hub.leave(&ben.place, true);
+        with(&hub, |session| session.alone = Some(ago(ALONE)));
+        hub.sweep();
+        assert_eq!(anna.last("ended")["type"], "ended");
+        assert!(hub.lock().sessions.is_empty() && hub.lock().codes.is_empty());
+        // its connection still thinks it is in the session
+        hub.leave(&anna.place, false);
+    }
+
+    #[test]
+    fn only_a_token_shows_that_two_connections_are_one_person() {
+        for (guest, company) in [
+            (Guest::proven as fn(&str) -> _, false),
+            (Guest::named, true),
+        ] {
+            let hub = hub();
+            let old = Guest::opening(&hub, guest("Anna"), ANNA);
+            with(&hub, |session| session.alone = Some(ago(ALONE)));
+            Guest::coming(&hub, &code(&hub), guest("Anna"), ANNA).unwrap();
+            hub.leave(&old.place, false);
+            hub.sweep();
+            assert_eq!(hub.lock().sessions.is_empty(), !company);
+        }
+    }
+
+    #[test]
+    fn somebody_alone_stays_alone_while_the_server_is_down() {
+        let old = hub();
+        Guest::hosting(&old, "Anna", ANNA);
+        let down = LINGER / 2;
+        with(&old, |session| session.alone = Some(ago(ALONE - down)));
+        let mut saved = old.save();
+        saved.at -= down.as_millis() as u64;
+        let next = hub();
+        assert_eq!(next.restore(saved), 1);
+        Guest::joining(&next, &code(&next), "Anna", ANNA).unwrap();
+        next.sweep();
+        assert!(next.lock().sessions.is_empty());
+    }
+
+    #[test]
+    fn a_dropped_connection_or_a_restart_is_no_company() {
+        let hub = hub();
+        let anna = Guest::hosting(&hub, "Anna", ANNA);
+        with(&hub, |session| session.alone = Some(ago(ALONE)));
+        hub.leave(&anna.place, false);
+        let hub = restarted(&hub);
+        // while nobody is there it waits like any other session
+        hub.sweep();
+        assert_eq!(hub.lock().sessions.len(), 1);
+        let mut anna = Guest::joining(&hub, &code(&hub), "Anna", ANNA).unwrap();
+        hub.sweep();
+        assert_eq!(anna.last("ended")["type"], "ended");
+        assert!(hub.lock().sessions.is_empty());
     }
 }

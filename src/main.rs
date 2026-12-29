@@ -7,11 +7,13 @@ mod inbox;
 mod outbox;
 mod protocol;
 mod proxy;
+mod saved;
 mod socket;
 mod stats;
 
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,7 +64,7 @@ const HEAD: Duration = Duration::from_secs(15);
 const MAX_HEAD: usize = 16 << 10;
 /// How long to wait before taking connections again when the system has no room for another.
 const CROWDED: Duration = Duration::from_secs(1);
-/// How often sessions nobody came back to are closed.
+/// How often sessions nobody came back to, or with one person left for too long, are closed.
 const SWEEP: Duration = Duration::from_secs(30);
 
 #[tokio::main]
@@ -99,6 +101,9 @@ async fn main() -> Result<()> {
     tracing::info!("taking up to {capacity} connections, with {files} open files allowed");
 
     let hub = Arc::new(Hub::new(capacity));
+    let file = std::env::var_os("SESSIONS_FILE")
+        .filter(|file| !file.is_empty())
+        .map(PathBuf::from);
     let sweeper = hub.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(SWEEP);
@@ -121,10 +126,24 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .await
         .with_context(|| format!("cannot listen on port {port}"))?;
+    // reading the file deletes it, so nothing after this may keep the server from starting
+    if let Some(file) = &file {
+        match saved::restore(&hub, file) {
+            Ok(0) => {}
+            Ok(sessions) => tracing::info!("took up {sessions} sessions from before the restart"),
+            Err(error) => tracing::warn!("starting without the earlier sessions: {error:#}"),
+        }
+    }
     tracing::info!("listening on port {port}");
     tokio::select! {
-        () = serve(listener, app, hub) => {}
+        () = serve(listener, app, hub.clone()) => {}
         () = shutdown() => {}
+    }
+    if let Some(file) = &file {
+        match saved::save(&hub, file) {
+            Ok(sessions) => tracing::info!("saved {sessions} sessions for the next start"),
+            Err(error) => tracing::error!("the sessions are lost: {error:#}"),
+        }
     }
     Ok(())
 }

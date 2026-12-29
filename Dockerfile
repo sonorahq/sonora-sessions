@@ -10,6 +10,7 @@ COPY --from=build /src/target/release/sonora-sessions /sonora-sessions
 COPY --from=build --chown=nonroot:nonroot /data /data
 ENV PORT=8080
 ENV STATS_FILE=/data/stats.csv
+ENV SESSIONS_FILE=/data/sessions.json
 # How many people may be connected at once. An idle connection takes about 9 KiB, so 100000 sit
 # near 1 GB and leave room for message queues inside a 6 GB container.
 ENV MAX_CONNECTIONS=100000
