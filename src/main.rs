@@ -3,6 +3,7 @@
 
 mod clean;
 mod hub;
+mod inbox;
 mod outbox;
 mod protocol;
 mod proxy;
@@ -16,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use axum::Router;
-use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Extension, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
@@ -29,6 +30,7 @@ use tower_service::Service as _;
 use tracing_subscriber::EnvFilter;
 
 use crate::hub::{Hub, Turned};
+use crate::inbox::{Counted, Slot};
 use crate::proxy::Trusted;
 use crate::stats::Stats;
 
@@ -112,7 +114,7 @@ async fn main() -> Result<()> {
         .route("/health", get(|| async { "ok" }))
         .route("/ws", get(upgrade))
         .with_state(Arc::new(Server {
-            hub,
+            hub: hub.clone(),
             trusted: Trusted::from_env().context("cannot read TRUSTED_PROXIES")?,
         }))
         .merge(stats.map(Stats::router).unwrap_or_default());
@@ -121,14 +123,14 @@ async fn main() -> Result<()> {
         .with_context(|| format!("cannot listen on port {port}"))?;
     tracing::info!("listening on port {port}");
     tokio::select! {
-        () = serve(listener, app) => {}
+        () = serve(listener, app, hub) => {}
         () = shutdown() => {}
     }
     Ok(())
 }
 
 /// Takes connections and answers each on a task of its own.
-async fn serve(listener: TcpListener, app: Router) {
+async fn serve(listener: TcpListener, app: Router, hub: Arc<Hub>) {
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(HEAD)
@@ -152,8 +154,11 @@ async fn serve(listener: TcpListener, app: Router) {
             }
         };
         let app = app.clone();
+        let slot = Slot::default();
+        let stream = Counted::new(stream, slot.clone(), hub.clone());
         let answer = service_fn(move |mut request: Request<Incoming>| {
             request.extensions_mut().insert(ConnectInfo(peer));
+            request.extensions_mut().insert(slot.clone());
             app.clone().call(request)
         });
         let connection = http
@@ -171,6 +176,7 @@ async fn upgrade(
     upgrade: WebSocketUpgrade,
     State(server): State<Arc<Server>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(slot): Extension<Slot>,
     headers: HeaderMap,
 ) -> Response {
     // a page open in somebody's browser would act from their address. Sonora is no browser and
@@ -190,6 +196,8 @@ async fn upgrade(
             return (StatusCode::TOO_MANY_REQUESTS, "too many connections").into_response();
         }
     };
+    // a connection asks for its upgrade once, so nothing is in the slot yet
+    let inbox = slot.get_or_init(|| admission.inbox.clone()).clone();
     upgrade
         .max_message_size(MAX_MESSAGE)
         // without it one frame could take 16 MiB before the message is found to be too large
@@ -199,7 +207,7 @@ async fn upgrade(
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_WRITE_BUFFER)
         .on_upgrade(move |socket| async move {
-            socket::serve(socket, hub, from, admission.outbox.clone()).await;
+            socket::serve(socket, hub, from, inbox, admission.outbox.clone()).await;
             drop(admission);
         })
 }

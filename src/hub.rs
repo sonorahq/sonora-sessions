@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rand::Rng as _;
 
 use crate::clean;
+use crate::inbox::Inbox;
 use crate::outbox::Outbox;
 use crate::protocol::{CROSS_PROVIDER, Encoded, Member, Playback, Reason, Reply};
 
@@ -25,8 +26,8 @@ const MAX_STATE: usize = 640 << 10;
 /// away and an old one's state may only grow to its fair share of them. So they never take more
 /// than twice as much, and nobody with a queue of common size is held back by what others keep.
 const KEPT: usize = 1 << 30;
-/// How many bytes of replies may wait for all clients together. Past it whoever leaves the most
-/// waiting is hung up on, until no more than three quarters are left. The process takes about half
+/// How many bytes of replies and of messages not complete yet may wait for all clients together. Past
+/// it whoever leaves the most waiting is hung up on, until no more than three quarters are left. The process takes about half
 /// as much again, since what is being written is copied.
 const WAITING: usize = 3 << 29;
 /// How many codes there are, all of six digits.
@@ -119,7 +120,7 @@ pub struct Hub {
     /// `KEPT` and `WAITING`, which a test makes smaller.
     kept: usize,
     waiting: usize,
-    /// What waits in the outbox of every open connection together, in bytes.
+    /// What waits in the inbox and outbox of every open connection together, in bytes.
     total: Arc<AtomicUsize>,
 }
 
@@ -137,7 +138,7 @@ struct Inner {
     /// Open connections per network.
     connections: HashMap<Network, usize>,
     /// Every open connection by its number, with who holds it and what waits for it.
-    open: HashMap<u64, (Network, Outbox)>,
+    open: HashMap<u64, (Network, Inbox, Outbox)>,
     /// What the states of all sessions take, in bytes.
     kept: usize,
 }
@@ -228,6 +229,13 @@ struct Absent {
     /// in time.
     hosted: bool,
     since: Instant,
+}
+
+impl Absent {
+    /// Whether they host the session again if they are back now.
+    fn awaited(&self) -> bool {
+        self.hosted && self.since.elapsed() < GRACE
+    }
 }
 
 impl Seat {
@@ -604,14 +612,17 @@ impl Hub {
             *inner.connections.entry(network).or_default() += 1;
         }
         let number = inner.number();
+        let inbox = Inbox::counted(self.total.clone());
         let outbox = Outbox::counted(self.total.clone());
-        inner
-            .open
-            .insert(number, (Network::whole(from), outbox.clone()));
+        inner.open.insert(
+            number,
+            (Network::whole(from), inbox.clone(), outbox.clone()),
+        );
         Ok(Admission {
             hub: self.clone(),
             number,
             from,
+            inbox,
             outbox,
         })
     }
@@ -631,8 +642,8 @@ impl Hub {
             return;
         }
         let mut parties: HashMap<Network, (usize, Vec<(usize, u64)>)> = HashMap::new();
-        for (number, (network, outbox)) in &inner.open {
-            let size = outbox.size();
+        for (number, (network, inbox, outbox)) in &inner.open {
+            let size = inbox.size() + outbox.size();
             if size > 0 {
                 let (total, connections) = parties.entry(*network).or_default();
                 *total += size;
@@ -653,12 +664,14 @@ impl Hub {
             let Some((size, number)) = connections.pop() else {
                 continue;
             };
-            inner.open[&number].1.give_up();
+            let (_, inbox, outbox) = &inner.open[&number];
+            inbox.give_up();
+            outbox.give_up();
             closed += 1;
             left = left.saturating_sub(size);
             parties.push((total - size, connections));
         }
-        tracing::warn!("too much waits to be read, hung up on {closed} clients");
+        tracing::warn!("too much waits to be sent or read, hung up on {closed} clients");
     }
 
     /// Forgets sessions nobody came back to, codes out of use and misses old enough not to count.
@@ -816,7 +829,8 @@ impl Inner {
             .and_then(|number| Some((*number, self.sessions.get_mut(number)?)))
             .filter(|(_, session)| session.lets_in(code, &who))
             .ok_or((Reason::NotFound, None))?;
-        if session.members.len() >= MAX_MEMBERS {
+        let awaited = session.awaits_host() && !session.hosted_by(&who);
+        if session.members.len() + usize::from(awaited) >= MAX_MEMBERS {
             return Err((Reason::Full, None));
         }
         let listens_elsewhere = newcomer
@@ -839,10 +853,10 @@ impl Inner {
             session.needs.push(CROSS_PROVIDER.to_owned());
             tracing::info!("session {number} now spans several providers");
         }
-        let hosts = session
-            .missing(&who)
-            .map(|at| session.absent.remove(at))
-            .is_some_and(|absent| absent.hosted && absent.since.elapsed() < GRACE);
+        let hosts = session.hosted_by(&who);
+        if let Some(at) = session.missing(&who) {
+            session.absent.remove(at);
+        }
         if hosts {
             for seat in &mut session.members {
                 seat.host = false;
@@ -888,11 +902,19 @@ impl Session {
     /// moment. Whoever stands in moves the session on like a host, but neither ends it nor
     /// removes anybody.
     fn hosts(&self, member: &str) -> bool {
-        self.seat(member).is_some_and(|seat| seat.host)
-            && !self
-                .absent
-                .iter()
-                .any(|absent| absent.hosted && absent.since.elapsed() < GRACE)
+        self.seat(member).is_some_and(|seat| seat.host) && !self.awaits_host()
+    }
+
+    /// Whether the connection of the host dropped so lately that they still host once they are
+    /// back. Their seat is kept free until then.
+    fn awaits_host(&self) -> bool {
+        self.absent.iter().any(Absent::awaited)
+    }
+
+    /// Whether `who` is the host whose connection dropped, back in time.
+    fn hosted_by(&self, who: &Person) -> bool {
+        self.missing(who)
+            .is_some_and(|at| self.absent[at].awaited())
     }
 
     /// Whether `who` gets in with `code`. One from before somebody was removed is good for a member
@@ -1026,6 +1048,8 @@ pub struct Admission {
     hub: Arc<Hub>,
     number: u64,
     from: IpAddr,
+    /// What the connection has sent of a message that is not complete yet.
+    pub inbox: Inbox,
     /// Where the replies for the connection go.
     pub outbox: Outbox,
 }
@@ -1406,6 +1430,26 @@ mod tests {
         assert!(hub.lock().sessions.is_empty() && hub.lock().codes.is_empty());
     }
 
+    /// Without it somebody could fill the session while its host is gone and be its host a minute
+    /// later.
+    #[test]
+    fn the_seat_of_a_host_who_may_be_back_stays_free() {
+        let hub = hub();
+        let anna = Guest::opening(&hub, Guest::proven("Anna"), ANNA);
+        for _ in 1..MAX_MEMBERS {
+            Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        }
+        hub.leave(&anna.place, false);
+        let refused = Guest::joining(&hub, &code(&hub), "Ben", BEN);
+        assert!(matches!(refused, Err(Reason::Full)));
+        let anna = Guest::coming(&hub, &code(&hub), Guest::proven("Anna"), CARL).unwrap();
+        assert_eq!(hosts(&hub), ["Anna"]);
+        // once the host stayed away for good, it is a seat like any other
+        hub.leave(&anna.place, false);
+        with(&hub, |session| session.absent[0].since -= GRACE);
+        Guest::joining(&hub, &code(&hub), "Carl", CARL).unwrap();
+    }
+
     #[test]
     fn being_first_back_does_not_take_the_session_from_its_host() {
         let hub = hub();
@@ -1635,6 +1679,29 @@ mod tests {
         drop((slow, same_house, many, last));
         assert_eq!(hub.total.load(Relaxed), 0);
         assert!(hub.lock().open.is_empty());
+    }
+
+    /// Whoever leaves many messages unfinished makes room like somebody who reads nothing.
+    #[test]
+    fn unfinished_messages_are_hung_up_on_too() {
+        let mut hub = Hub::new(1_000);
+        hub.waiting = 100_000;
+        let hub = Arc::new(hub);
+        let connect = |from: &str, bytes: usize| {
+            let admission = hub.admit(from.parse().unwrap()).ok().unwrap();
+            admission.inbox.arrived(bytes);
+            admission
+        };
+        let many: Vec<_> = (0..30).map(|_| connect(ANNA, 3_000)).collect();
+        let (slow, last) = (connect(BEN, 9_000), connect(CARL, 3_000));
+        hub.relieve();
+        assert!(slow.inbox.size() > 0 && last.inbox.size() > 0);
+        assert_eq!(many.iter().filter(|one| one.inbox.size() > 0).count(), 21);
+        // whoever was hung up on counts no more, so nobody else has to go for them
+        many.iter().for_each(|one| one.inbox.arrived(1_000));
+        assert_eq!(hub.total.load(Relaxed), 96_000);
+        drop((many, slow, last));
+        assert_eq!(hub.total.load(Relaxed), 0);
     }
 
     /// Every app answers a session in which nothing plays with what it plays itself, which must

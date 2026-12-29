@@ -12,6 +12,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::clean;
 use crate::hub::{self, Hub, Newcomer, Place};
+use crate::inbox::Inbox;
 use crate::outbox::Outbox;
 use crate::protocol::{Reason, Reply, Request, VERSION};
 
@@ -26,13 +27,15 @@ const RATE: f64 = 30.;
 /// A message counts once more for every so many bytes, about as much as a state with a full queue
 /// takes.
 const WEIGHT: f64 = (128 << 10) as f64;
-/// How many messages opening or joining a session counts for, since it takes the server longer
-/// and no client does it often.
-const ENTRY: f64 = 10.;
+/// How many messages more a request counts for that tells everyone in a session who is in it, or all
+/// of the session anew. It takes the server longer, and no client does it often.
+const ANNOUNCED: f64 = 10.;
+// a host may remove everybody at once without waiting
+const _: () = assert!((1. + ANNOUNCED) * 16. <= BURST);
 
 /// Serves one client until it hangs up, goes quiet or falls too far behind, then takes it out of
 /// its session.
-pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr, outbox: Outbox) {
+pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr, inbox: Inbox, outbox: Outbox) {
     let (mut sink, mut stream) = socket.split();
     let replies = outbox.clone();
     let mut writer = tokio::spawn(async move {
@@ -48,7 +51,7 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr, outbox: Outbo
 
     let mut place: Option<Place> = None;
     tokio::select! {
-        () = listen(&mut stream, &hub, from, &outbox, &mut place) => {}
+        () = listen(&mut stream, &hub, from, &inbox, &outbox, &mut place) => {}
         () = outbox.overrun() => tracing::warn!("a client is not keeping up, hanging up on it"),
         _ = &mut writer => {}
     }
@@ -65,12 +68,13 @@ async fn listen(
     stream: &mut SplitStream<WebSocket>,
     hub: &Hub,
     from: IpAddr,
+    inbox: &Inbox,
     outbox: &Outbox,
     place: &mut Option<Place>,
 ) {
     let mut allowance = Allowance::default();
     let mut quiet = Instant::now() + IDLE;
-    while let Ok(Some(Ok(message))) = timeout_at(quiet, stream.next()).await {
+    while let Ok(Some(Ok(message))) = timeout_at(quiet, next(stream, inbox)).await {
         let text = match message {
             Message::Text(text) => text,
             Message::Close(_) => break,
@@ -90,9 +94,7 @@ async fn listen(
                 continue;
             }
         };
-        if matches!(request, Request::Create { .. } | Request::Join { .. }) {
-            allowance.spend(ENTRY).await;
-        }
+        allowance.spend(extra(&request)).await;
         match request {
             Request::Create {
                 version,
@@ -184,6 +186,15 @@ async fn listen(
     }
 }
 
+/// The next message, once the last one is dealt with and its room is free again.
+async fn next(
+    stream: &mut SplitStream<WebSocket>,
+    inbox: &Inbox,
+) -> Option<Result<Message, axum::Error>> {
+    inbox.clear();
+    stream.next().await
+}
+
 /// How much more a client may send right now. One that sends more is not read for a while, which
 /// holds up nobody else, and loses nothing it sent.
 struct Allowance {
@@ -212,6 +223,17 @@ impl Allowance {
     }
 }
 
+/// What `request` counts for on top of being a message.
+fn extra(request: &Request) -> f64 {
+    match request {
+        Request::Create { .. }
+        | Request::Join { .. }
+        | Request::Provider { .. }
+        | Request::Kick { .. } => ANNOUNCED,
+        Request::State { .. } | Request::Leave | Request::Ping { .. } => 0.,
+    }
+}
+
 fn refuse(outbox: &Outbox, reason: Reason, provider: Option<String>) {
     outbox.send(&Reply::Error { reason, provider });
 }
@@ -224,7 +246,7 @@ mod tests {
     async fn sending(gap: Duration, time: Duration) -> Duration {
         let mut allowance = Allowance::default();
         // the pings an app opens with
-        allowance.spend(ENTRY + 11.).await;
+        allowance.spend(ANNOUNCED + 11.).await;
         let start = Instant::now();
         let mut due = start;
         while due - start < time {
@@ -252,5 +274,16 @@ mod tests {
         }
         let took = start.elapsed().as_secs_f64();
         assert!((49.0..51.0).contains(&took), "{took}");
+    }
+
+    /// A few bytes of these make the server write out the whole member list to everybody.
+    #[test]
+    fn requests_told_to_everybody_cost_more() {
+        for request in [
+            r#"{ "type": "provider", "provider": "deezer" }"#,
+            r#"{ "type": "kick", "member": "m1" }"#,
+        ] {
+            assert_eq!(extra(&serde_json::from_str(request).unwrap()), ANNOUNCED);
+        }
     }
 }
