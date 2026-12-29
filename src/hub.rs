@@ -231,6 +231,13 @@ struct Absent {
     since: Instant,
 }
 
+impl Absent {
+    /// Whether they host the session again if they are back now.
+    fn awaited(&self) -> bool {
+        self.hosted && self.since.elapsed() < GRACE
+    }
+}
+
 impl Seat {
     /// Whether this member's app listed `feature`.
     fn can(&self, feature: &str) -> bool {
@@ -822,7 +829,8 @@ impl Inner {
             .and_then(|number| Some((*number, self.sessions.get_mut(number)?)))
             .filter(|(_, session)| session.lets_in(code, &who))
             .ok_or((Reason::NotFound, None))?;
-        if session.members.len() >= MAX_MEMBERS {
+        let awaited = session.awaits_host() && !session.hosted_by(&who);
+        if session.members.len() + usize::from(awaited) >= MAX_MEMBERS {
             return Err((Reason::Full, None));
         }
         let listens_elsewhere = newcomer
@@ -845,10 +853,10 @@ impl Inner {
             session.needs.push(CROSS_PROVIDER.to_owned());
             tracing::info!("session {number} now spans several providers");
         }
-        let hosts = session
-            .missing(&who)
-            .map(|at| session.absent.remove(at))
-            .is_some_and(|absent| absent.hosted && absent.since.elapsed() < GRACE);
+        let hosts = session.hosted_by(&who);
+        if let Some(at) = session.missing(&who) {
+            session.absent.remove(at);
+        }
         if hosts {
             for seat in &mut session.members {
                 seat.host = false;
@@ -894,11 +902,19 @@ impl Session {
     /// moment. Whoever stands in moves the session on like a host, but neither ends it nor
     /// removes anybody.
     fn hosts(&self, member: &str) -> bool {
-        self.seat(member).is_some_and(|seat| seat.host)
-            && !self
-                .absent
-                .iter()
-                .any(|absent| absent.hosted && absent.since.elapsed() < GRACE)
+        self.seat(member).is_some_and(|seat| seat.host) && !self.awaits_host()
+    }
+
+    /// Whether the connection of the host dropped so lately that they still host once they are
+    /// back. Their seat is kept free until then.
+    fn awaits_host(&self) -> bool {
+        self.absent.iter().any(Absent::awaited)
+    }
+
+    /// Whether `who` is the host whose connection dropped, back in time.
+    fn hosted_by(&self, who: &Person) -> bool {
+        self.missing(who)
+            .is_some_and(|at| self.absent[at].awaited())
     }
 
     /// Whether `who` gets in with `code`. One from before somebody was removed is good for a member
@@ -1412,6 +1428,26 @@ mod tests {
         assert_eq!(with(&hub, |session| session.members.len()), 1);
         hub.leave(&ben.place, true);
         assert!(hub.lock().sessions.is_empty() && hub.lock().codes.is_empty());
+    }
+
+    /// Without it somebody could fill the session while its host is gone and be its host a minute
+    /// later.
+    #[test]
+    fn the_seat_of_a_host_who_may_be_back_stays_free() {
+        let hub = hub();
+        let anna = Guest::opening(&hub, Guest::proven("Anna"), ANNA);
+        for _ in 1..MAX_MEMBERS {
+            Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        }
+        hub.leave(&anna.place, false);
+        let refused = Guest::joining(&hub, &code(&hub), "Ben", BEN);
+        assert!(matches!(refused, Err(Reason::Full)));
+        let anna = Guest::coming(&hub, &code(&hub), Guest::proven("Anna"), CARL).unwrap();
+        assert_eq!(hosts(&hub), ["Anna"]);
+        // once the host stayed away for good, it is a seat like any other
+        hub.leave(&anna.place, false);
+        with(&hub, |session| session.absent[0].since -= GRACE);
+        Guest::joining(&hub, &code(&hub), "Carl", CARL).unwrap();
     }
 
     #[test]

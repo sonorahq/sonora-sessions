@@ -28,7 +28,7 @@ depends on whether the client gave it a `token`:
 - **With a token** it is the same person wherever it comes from and whatever its name is by now. A
   host has a minute to come back as the host. Until then whoever came next stands in: their app
   moves the session on like a host's, but their `Kick` does nothing and their `Leave` takes out only
-  them. After that minute they are the host.
+  them. The host's seat stays free for that minute, so only 15 others fit. After it they are the host.
 - **Without one** the server has only its name and address, which anybody in the same house can give
   as well. A host's seat goes to whoever came next at once and for good, and the host who comes back
   is a member like any other. Only a session that emptied takes the first to come back as its host.
