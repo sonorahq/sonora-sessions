@@ -20,6 +20,13 @@ members, and **one** playback state
 A session that empties lingers for two minutes, so a client whose connection dropped comes back
 to the same code. The first to come back becomes its host, unless the host proves to be back in time, below.
 
+A session ends for good when nobody has had company in it for 15 minutes. The server sends `Ended` to
+the one member left. Losing the connection and coming back does not start the 15 minutes again.
+
+When the server restarts, it keeps every session and treats each member as one whose connection
+dropped at that moment, so the rules below apply to them. The [README](README.md#restarts) says where
+the sessions are saved.
+
 ### Coming back
 
 A client that lost its connection sends `Join` again with the code it knows. How the server knows it
@@ -141,6 +148,7 @@ What the server does on its own:
 - gives the session a new code when the host removes someone, since the old one would let them back
   in, and tells the others with a new `Joined`. If nothing plays in the session, the state each of
   their apps answers that with is not taken, or removing someone would start another member's music,
+- ends a session one person has been alone in for 15 minutes,
 - spares a client that reads slowly the states and member lists that newer ones replaced.
 
 ## What a session asks of its members
