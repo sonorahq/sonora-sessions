@@ -60,10 +60,10 @@ Starting or joining a session, removing somebody and switching the provider coun
 One that sends more is read more slowly and loses nothing. A connection ends when it leaves more
 than 2 MiB of replies waiting, takes more than 30 seconds for one, or sends nothing for a minute.
 
-The replies waiting for everybody together may take 1.5 GiB. Past that the address or `/48` that
-leaves the most waiting loses its fullest connections first. What the sessions play may take 1 GiB
-together. Past that nobody can start another session, and the state of a running one may not grow
-beyond about 107 KiB, which most full queues stay below.
+The replies waiting for everybody and the messages still on their way in may take 1.5 GiB together.
+Past that the address or `/48` with the most of both loses its fullest connections first. What the
+sessions play may take 1 GiB together. Past that nobody can start another session, and the state of
+a running one may not grow beyond about 107 KiB, which most full queues stay below.
 
 [MODEL.md](MODEL.md) says what a session holds, which queue is which, and what the host, a member
 and the server may each do.

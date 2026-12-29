@@ -12,6 +12,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::clean;
 use crate::hub::{self, Hub, Newcomer, Place};
+use crate::inbox::Inbox;
 use crate::outbox::Outbox;
 use crate::protocol::{Reason, Reply, Request, VERSION};
 
@@ -34,7 +35,7 @@ const _: () = assert!((1. + ANNOUNCED) * 16. <= BURST);
 
 /// Serves one client until it hangs up, goes quiet or falls too far behind, then takes it out of
 /// its session.
-pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr, outbox: Outbox) {
+pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr, inbox: Inbox, outbox: Outbox) {
     let (mut sink, mut stream) = socket.split();
     let replies = outbox.clone();
     let mut writer = tokio::spawn(async move {
@@ -50,7 +51,7 @@ pub async fn serve(socket: WebSocket, hub: Arc<Hub>, from: IpAddr, outbox: Outbo
 
     let mut place: Option<Place> = None;
     tokio::select! {
-        () = listen(&mut stream, &hub, from, &outbox, &mut place) => {}
+        () = listen(&mut stream, &hub, from, &inbox, &outbox, &mut place) => {}
         () = outbox.overrun() => tracing::warn!("a client is not keeping up, hanging up on it"),
         _ = &mut writer => {}
     }
@@ -67,12 +68,13 @@ async fn listen(
     stream: &mut SplitStream<WebSocket>,
     hub: &Hub,
     from: IpAddr,
+    inbox: &Inbox,
     outbox: &Outbox,
     place: &mut Option<Place>,
 ) {
     let mut allowance = Allowance::default();
     let mut quiet = Instant::now() + IDLE;
-    while let Ok(Some(Ok(message))) = timeout_at(quiet, stream.next()).await {
+    while let Ok(Some(Ok(message))) = timeout_at(quiet, next(stream, inbox)).await {
         let text = match message {
             Message::Text(text) => text,
             Message::Close(_) => break,
@@ -182,6 +184,15 @@ async fn listen(
         }
         hub.relieve();
     }
+}
+
+/// The next message, once the last one is dealt with and its room is free again.
+async fn next(
+    stream: &mut SplitStream<WebSocket>,
+    inbox: &Inbox,
+) -> Option<Result<Message, axum::Error>> {
+    inbox.clear();
+    stream.next().await
 }
 
 /// How much more a client may send right now. One that sends more is not read for a while, which
