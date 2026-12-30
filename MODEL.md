@@ -45,6 +45,18 @@ minutes, by either way of being known and also while the server still counts the
 Nobody else can. Neither can anybody from the address a member was removed from, since the one who
 was removed could be back under another name, nor with a code older than the last eight.
 
+### Several devices of one listener
+
+The devices of one listener share one place in a session, held by the device that plays. A device
+takes the place over by sending `Join` with the session's `token` while another device still has it.
+It keeps the name, the position in the list and the host role, gets a new member id, and does not
+count against the 16 members. The device that had the place receives an `Error` with the reason
+`moved` and stops playing.
+
+`Join` has an optional string field `was` for a device that reconnects after a dropped connection. It
+holds the member id the device had. If another device took the place over in the meantime, the server
+answers with `moved` and changes nothing. This does not count as a wrong code.
+
 ### The token
 
 `token` is an optional string field of `Create` and of `Join`:
@@ -59,6 +71,7 @@ was removed could be back under another name, nor with a code older than the las
   other shape for none.
 - It sends the same one with every `Join` that brings it back to that session, and makes up another
   one for the next session.
+- It gives the token to the listener's other devices only, over the listener's own account.
 - It is a password for the member's place in the session. A client keeps it in memory, never logs it
   and never shows it. The server repeats it to nobody, the member itself included.
 
