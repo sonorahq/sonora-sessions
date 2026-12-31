@@ -329,6 +329,8 @@ pub struct Newcomer {
     pub features: Vec<String>,
     /// The secret their app is known by when it comes back.
     pub token: Option<String>,
+    /// The seat their app last had in the session, when it only wants that one back.
+    pub was: Option<String>,
 }
 
 impl Newcomer {
@@ -421,8 +423,10 @@ impl Hub {
 
     /// Adds the sender to the session `code` names, on its own provider where the session can
     /// take one more, and on the session's where it cannot. The first to come back to a session
-    /// that emptied becomes its host, unless the host does within [`GRACE`]. Every refusal counts
-    /// as a wrong code, since it tells a code that leads somewhere from one that does not.
+    /// that emptied becomes its host, unless the host does within [`GRACE`]. Somebody whose token
+    /// already has a seat takes that one over, name and host included, and its old connection is
+    /// told [`Reason::Moved`]. Every refusal counts as a wrong code, since it tells a code that
+    /// leads somewhere from one that does not, except the one that takes a token of the session.
     pub fn join(
         &self,
         code: &str,
@@ -435,7 +439,7 @@ impl Hub {
             return Err((Reason::RateLimited, None));
         }
         let joined = inner.join(code, newcomer, from, outbox);
-        if joined.is_err() {
+        if matches!(&joined, Err((reason, _)) if !matches!(reason, Reason::Moved)) {
             inner.miss(from);
         }
         joined
@@ -529,13 +533,11 @@ impl Hub {
             tracing::info!("session {} ended by its host", place.session);
             return;
         }
-        // a client may be back on a new connection before its old one is known to be gone
-        let back = session
-            .members
-            .iter()
-            .position(|other| other.who.is(&seat.who));
-        let proven = seat.who.token.is_some();
-        if !deliberate && back.is_none() {
+        // a client without a token may be back on a new connection before its old one is known to
+        // be gone
+        let back = session.members.iter().any(|other| other.who.is(&seat.who));
+        if !deliberate && !back {
+            let proven = seat.who.token.is_some();
             session.remember(seat.who, hosted && proven);
         }
         if session.members.is_empty() {
@@ -544,8 +546,7 @@ impl Hub {
             return;
         }
         if seat.host {
-            let next = back.filter(|_| proven).unwrap_or(0);
-            session.members[next].host = true;
+            session.members[0].host = true;
         }
         session.announce_members(None);
     }
@@ -943,8 +944,14 @@ impl Inner {
             .and_then(|number| Some((*number, self.sessions.get_mut(number)?)))
             .filter(|(_, session)| session.lets_in(code, &who))
             .ok_or((Reason::NotFound, None))?;
+        let held = session.held_by(&who);
+        if let (Some(at), Some(was)) = (held, &newcomer.was)
+            && session.members[at].id != *was
+        {
+            return Err((Reason::Moved, None));
+        }
         let awaited = session.awaits_host() && !session.hosted_by(&who);
-        if session.members.len() + usize::from(awaited) >= MAX_MEMBERS {
+        if held.is_none() && session.members.len() + usize::from(awaited) >= MAX_MEMBERS {
             return Err((Reason::Full, None));
         }
         let listens_elsewhere = newcomer
@@ -959,7 +966,11 @@ impl Inner {
         // theirs, else it joins on the session's, and failing both it has nothing to listen on
         let on_its_own = listens_elsewhere
             && newcomer.can(CROSS_PROVIDER)
-            && session.members.iter().all(|seat| seat.can(CROSS_PROVIDER));
+            && session
+                .members
+                .iter()
+                .enumerate()
+                .all(|(at, seat)| Some(at) == held || seat.can(CROSS_PROVIDER));
         if !on_its_own && !newcomer.has(&session.provider) {
             return Err((Reason::Provider, Some(session.provider.clone())));
         }
@@ -976,17 +987,28 @@ impl Inner {
                 seat.host = false;
             }
         }
-        session.members.push(Seat {
+        let old = held.map(|at| session.members.remove(at));
+        if let Some(old) = &old {
+            old.outbox.send(&Reply::Error {
+                reason: Reason::Moved,
+                provider: None,
+            });
+        }
+        let hosts = hosts || old.is_some_and(|old| old.host) || session.members.is_empty();
+        let seat = Seat {
             id: member.clone(),
             name: session.distinct(&newcomer.name),
             who,
             image: newcomer.image,
             provider: newcomer.provider,
             features: newcomer.features,
-            host: hosts || session.members.is_empty(),
+            host: hosts,
             settling: None,
             outbox,
-        });
+        };
+        session
+            .members
+            .insert(held.unwrap_or(session.members.len()), seat);
         session.emptied = None;
         session.note_alone();
         session.welcome(&member);
@@ -1090,19 +1112,9 @@ impl Session {
         }
     }
 
-    /// Notes since when nobody has company in the session, after somebody came or went. Somebody back
-    /// before their old connection ended is no company to themselves. Only a token shows that, since
-    /// two people in one house may give the same name.
+    /// Notes since when nobody has company in the session, after somebody came or went.
     fn note_alone(&mut self) {
-        let again = |at: usize| {
-            let token = &self.members[at].who.token;
-            token.is_some()
-                && self.members[..at]
-                    .iter()
-                    .any(|seat| seat.who.token == *token)
-        };
-        let people = (0..self.members.len()).filter(|at| !again(*at)).count();
-        match people {
+        match self.members.len() {
             0 | 1 => _ = self.alone.get_or_insert_with(Instant::now),
             _ => self.alone = None,
         }
@@ -1115,6 +1127,13 @@ impl Session {
 
     fn seat(&self, member: &str) -> Option<&Seat> {
         self.members.iter().find(|seat| seat.id == member)
+    }
+
+    /// Where the seat of `who` is, when their token shows that one of the members is them. Two
+    /// people in one house may give the same name, so without a token nobody holds a seat.
+    fn held_by(&self, who: &Person) -> Option<usize> {
+        who.token.as_ref()?;
+        self.members.iter().position(|seat| seat.who.is(who))
     }
 
     fn seat_mut(&mut self, member: &str) -> Option<&mut Seat> {
@@ -1329,6 +1348,7 @@ mod tests {
                 false => Vec::new(),
             },
             token: None,
+            was: None,
         }
     }
 
@@ -1700,8 +1720,44 @@ mod tests {
         Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
         Guest::coming(&hub, &code(&hub), Guest::proven("Anna"), CARL).unwrap();
         hub.leave(&old.place, false);
-        assert_eq!(hosts(&hub), ["Anna (2)"]);
+        assert_eq!(hosts(&hub), ["Anna"]);
         assert!(with(&hub, |session| session.absent.is_empty()));
+    }
+
+    /// One listener's devices pass the seat between them, and the others only see it change hands.
+    #[test]
+    fn another_device_with_the_token_takes_the_seat_over() {
+        let hub = hub();
+        let mut phone = Guest::opening(&hub, Guest::proven("Anna"), ANNA);
+        let mut ben = Guest::joining(&hub, &code(&hub), "Ben", BEN).unwrap();
+        for _ in 2..MAX_MEMBERS {
+            Guest::joining(&hub, &code(&hub), "Carl", CARL).unwrap();
+        }
+        let mut desk = Guest::coming(&hub, &code(&hub), Guest::proven("Anna"), CARL).unwrap();
+        assert_eq!(phone.last("error")["reason"], "moved");
+        let told = &ben.last("members")["members"];
+        assert_eq!(told.as_array().unwrap().len(), MAX_MEMBERS);
+        assert_eq!(told[0]["id"], desk.place.member);
+        assert_eq!(told[0]["name"], "Anna");
+        assert_eq!(told[0]["host"], true);
+
+        // the phone coming back for its old seat neither takes it nor counts as guessing
+        let back = || Newcomer {
+            was: Some(phone.place.member.clone()),
+            ..Guest::proven("Anna")
+        };
+        for _ in 0..=MISSES {
+            let refused = Guest::coming(&hub, &code(&hub), back(), ANNA);
+            assert!(matches!(refused, Err(Reason::Moved)));
+        }
+        hub.leave(&phone.place, true);
+        assert_eq!(with(&hub, |session| session.members.len()), MAX_MEMBERS);
+        assert!(desk.last("error").is_null());
+
+        // once the seat is free again, whichever device is back first has it
+        hub.leave(&desk.place, false);
+        Guest::coming(&hub, &code(&hub), back(), ANNA).unwrap();
+        assert_eq!(hosts(&hub), ["Anna"]);
     }
 
     #[test]

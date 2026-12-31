@@ -77,9 +77,15 @@ pub enum Request {
         /// What the sender's app can do, as in `Create`.
         #[serde(default)]
         features: Vec<String>,
-        /// As in `Create`, and the same one whenever the sender comes back to the session.
+        /// As in `Create`, and the same one whenever the sender comes back to the session. A
+        /// sender whose token has a seat already takes it over.
         #[serde(default)]
         token: Option<String>,
+        /// The member the sender was, when it only comes back after a dropped connection. It is
+        /// turned away with [`Reason::Moved`] when another of the listener's devices has the seat
+        /// by now.
+        #[serde(default)]
+        was: Option<String>,
     },
     /// What plays on the sender now. `seq` counts the sender's own states, and every member,
     /// the sender included, hears the state back in the order the server took it.
@@ -161,6 +167,8 @@ pub enum Reason {
     /// The session asks of its members something this client did not list among its features,
     /// as playing a session whose members listen on several providers.
     Unsupported,
+    /// Another device with the client's token has its seat in the session now.
+    Moved,
     /// The request made no sense in this state, as a state sent outside a session.
     Invalid,
 }

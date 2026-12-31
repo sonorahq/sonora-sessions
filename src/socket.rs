@@ -122,6 +122,7 @@ async fn listen(
                     providers: vec![provider.clone()],
                     features: clean::features(features),
                     token: clean::token(token),
+                    was: None,
                 };
                 match hub.create(newcomer, provider, from, outbox.clone()) {
                     Ok(joined) => *place = Some(joined),
@@ -137,6 +138,7 @@ async fn listen(
                 provider,
                 features,
                 token,
+                was,
             } => {
                 if version != VERSION {
                     refuse(outbox, Reason::Version, None);
@@ -153,6 +155,7 @@ async fn listen(
                     providers: clean::slugs(providers),
                     features: clean::features(features),
                     token: clean::token(token),
+                    was,
                 };
                 match hub.join(&code, newcomer, from, outbox.clone()) {
                     Ok(joined) => *place = Some(joined),
